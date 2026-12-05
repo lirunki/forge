@@ -235,6 +235,18 @@ public final class LiteRtLmBridgePlugin extends Plugin {
             "Text + image + audio · 32K supported (2K benchmark context) · Android S26 Ultra tested",
             true, true, true, 32768
         ),
+        new Model(
+            "lfm3-1-7b-mixed-int4-2048",
+            "LFM3 1.7B · mixed INT4 · 2K context",
+            "litert-community/LFM3-1.7B-LiteRT",
+            "4c387e3895080664c3408e480b8c82fcfa425394",
+            "LFM3-1.7B_mixed_int4_ekv2048.litertlm",
+            1441620928L,
+            "0400d8ffdb00e4bbe1209120e2c7baf05322a8c900839b0a94cc28f599011196",
+            "LFM Open License v1.0 (commercial-use threshold applies)",
+            "Text chat · mixed INT4 · 2K context · tool calls are XML text; device behavior untested",
+            true, false, false, 2048
+        ),
     };
 
     private static final class Model {

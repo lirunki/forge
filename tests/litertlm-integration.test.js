@@ -85,6 +85,10 @@ test('catalog artifacts are pinned, size checked, and SHA-256 verified', () => {
   assert.match(native, /1ab56460263fe94fde5fec160363d3aacbae9c5ee3638121c11feb51e483e29d/);
   assert.match(native, /LFM3 Audio 2B/);
   assert.match(native, /lfm3-audio-2b_int4_b128_c2048_h30\.litertlm/);
+  assert.match(native, /LFM3 1\.7B/);
+  assert.match(native, /LFM3-1\.7B_mixed_int4_ekv2048\.litertlm/);
+  assert.match(native, /0400d8ffdb00e4bbe1209120e2c7baf05322a8c900839b0a94cc28f599011196/);
+  assert.match(native, /lfm3-1-7b-mixed-int4-2048/);
   assert.match(native, /1531232624L/);
   assert.match(native, /5168b79a795d1737e789f22a84f5830e808f45a3ba2d3a02099b4d291bda4f02/);
   assert.match(native, /commercial-use threshold applies/);
@@ -138,6 +142,15 @@ test('offline model manifest is curated, pinned, and capability-labeled', () => 
   assert.equal(contextById['qwen25-coder-7b-wi4'], 4096);
   assert.equal(contextById['gemma4-e4b-litert'], 32768);
   assert.equal(contextById['gemma4-e2b-litert'], 32768);
+  assert.equal(contextById['lfm3-1-7b-mixed-int4-2048'], 2048);
+  const lfm3 = modelCatalog.models.find(model => model.id === 'lfm3-1-7b-mixed-int4-2048');
+  assert.equal(lfm3.repo, 'litert-community/LFM3-1.7B-LiteRT');
+  assert.equal(lfm3.revision, '4c387e3895080664c3408e480b8c82fcfa425394');
+  assert.equal(lfm3.file, 'LFM3-1.7B_mixed_int4_ekv2048.litertlm');
+  assert.equal(lfm3.bytes, 1441620928);
+  assert.equal(lfm3.sha256, '0400d8ffdb00e4bbe1209120e2c7baf05322a8c900839b0a94cc28f599011196');
+  assert.equal(lfm3.license, 'LFM Open License v1.0 (commercial-use threshold applies)');
+  assert.deepEqual([lfm3.instruct, lfm3.image, lfm3.audio], [true, false, false]);
   const coder7b = modelCatalog.models.find(model => model.id === 'qwen25-coder-7b-wi4');
   assert.equal(coder7b.repo, 'Uranos8685/qwen2.5-coder-7b-it-dynamic_wi4_afp32');
   assert.equal(coder7b.bytes, 3852009456);
@@ -175,6 +188,7 @@ test('offline model manifest is curated, pinned, and capability-labeled', () => 
   assert.match(native, /"qwen25-coder-7b-wi4"/);
   assert.match(native, /"gemma4-e4b-litert"/);
   assert.match(native, /"gemma4-e2b-litert"/);
+  assert.match(native, /"lfm3-1-7b-mixed-int4-2048"/);
   assert.match(native, /setInstanceFollowRedirects\(false\)/);
   assert.match(native, /connection\.getResponseCode\(\)/);
   assert.match(native, /remote_catalog_checked_at_v1/);
