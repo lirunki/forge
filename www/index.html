@@ -7392,9 +7392,19 @@ termux-reload-settings</div>
       for (const r of PROMPT_PROFILE_CONFIG.recommendations || []) if ((r.patterns || []).some(p => { try { return new RegExp(p, 'i').test(name); } catch (_) { return false; } })) return r.profile;
       return 'normal';
     }
-    function getPromptProfile(providerId, model) { const saved = promptProfileMap()[promptProfileKey(providerId, model)]; return ['tiny','normal','advanced'].includes(saved) ? saved : recommendedPromptProfile(model); }
+    function getPromptProfile(providerId, model) { const saved = promptProfileMap()[promptProfileKey(providerId, model)]; return ['tiny','offline','normal','advanced'].includes(saved) ? saved : recommendedPromptProfile(model); }
     function setPromptProfile(providerId, model, profile) { try { const m = promptProfileMap(); m[promptProfileKey(providerId, model)] = profile; localStorage.setItem(LS.promptProfiles, JSON.stringify(m)); } catch (_) {} }
-    function syncPromptProfile() { if (el.promptProfile) el.promptProfile.value = getPromptProfile(activeProviderId, el.model?.value); }
+    function getEffectiveForgePromptProfile(providerId, model) {
+      const saved = promptProfileMap()[promptProfileKey(providerId, model)];
+      if (['tiny','offline','normal','advanced'].includes(saved)) return saved;
+      return providerId === 'litertlm' ? 'offline' : recommendedPromptProfile(model);
+    }
+    function syncPromptProfile() {
+      if (!el.promptProfile) return;
+      el.promptProfile.value = getEffectiveForgePromptProfile(activeProviderId, el.model?.value);
+      el.promptProfile.disabled = false;
+      el.promptProfile.title = '';
+    }
     async function initPromptProfileConfig() {
       // The APK asset is the guaranteed baseline. Git refreshes only when a
       // provider is selected, and never more than once per hour.
@@ -22542,13 +22552,15 @@ ${localOffline
       const wantCar = !!opts.wantCar;
       const toolSettings = opts.tools || loadReforgeToolSettings();
       // System: factory rules + reforge emphasis (profile may use compact prompt)
-      const promptProfile = backendForRuntime(getAiRuntime()) === 'litertlm' ? 'tiny' : getPromptProfile(activeProviderId, el.model?.value);
-      let system = systemPromptForProfile(promptProfile);
-      if (promptProfile === 'tiny' && backendForRuntime(getAiRuntime()) !== 'litertlm') {
+      const offlineReforge = backendForRuntime(getAiRuntime()) === 'litertlm';
+      const offlineProfileId = offlineReforge ? offlineModelProfileId((await LiteRtLmBridge.getCatalog())?.activeModelId) : '';
+      const promptProfile = getEffectiveForgePromptProfile(activeProviderId, el.model?.value);
+      let system = offlineReforge && promptProfile === 'offline' ? offlineModelSystemPrompt(offlineProfileId) : systemPromptForProfile(promptProfile);
+      if (promptProfile === 'tiny' && !offlineReforge) {
         system += '\n\nTINY SINGLE-SHOT PROMPT:\n' + await getTinyPromptMd();
         if (isAgenticLoopEnabled()) system += '\n\nTINY LOOP OPTION: If you need to build in small workspace steps, call read_tiny_loop. Forge will then provide TINY_LOOP.md and expose only fs_read, fs_write, and finish. Otherwise return the required JSON directly.';
       }
-      system += `
+      if (!offlineReforge) system += `
 
 REFORGE MODE (active):
 You are updating an EXISTING mini-app the user already uses.
@@ -22558,25 +22570,20 @@ Modernize ForgeHost usage to current best practices (camera/media/AI attachments
 If the app is a chat/agent with tools, migrate device tools to ForgeHost.tools.list/run and add tool settings UI as specified in the user prompt.
 Do not add unrelated demo features. Do not replace the product with a generic shell.
 Return complete html, not a diff.`;
-      if (toolSettings && toolSettings.enabled) {
+      if (!offlineReforge && toolSettings && toolSettings.enabled) {
         system += '\n\n' + buildReforgeToolsPromptSection(app, toolSettings);
       }
-      if (wantCar) {
+      if (!offlineReforge && wantCar) {
         system += '\n\n' + CAR_COMPAT_SYSTEM_ADDON;
         system += '\n\nAA REFORGE NOTE: User chose AA-COMPAT mode. Adapt the same product for AAForge/driving: keep the job-to-be-done, ' +
           'add/refresh the aaforge-car contract, prefer large actions + voice/AI; gracefully stub or gate camera/files/qr if present.';
-      } else {
+      } else if (!offlineReforge) {
         system += '\n\nSTANDARD REFORGE NOTE: User chose STANDARD mode. Full Forge phone UI is OK. ' +
           'Do not require aaforge-car. Keep phone features (camera/files/etc.) working when the original app has them.';
       }
 
       const userText = buildReforgeUserPrompt(app, { wantCar, tools: toolSettings });
-      let offlineWorkspaceMode = false;
-      if (backendForRuntime(getAiRuntime()) === 'litertlm') {
-        const catalog = await LiteRtLmBridge.getCatalog();
-        const model = (catalog.models || []).find(item => item.id === catalog.activeModelId);
-        offlineWorkspaceMode = !!model?.toolCallingSupported;
-      }
+      const offlineWorkspaceMode = false;
       if (isAgenticLoopEnabled() || isCodeModeEnabled()) {
         system += '\n\nBUILD OPTION (agentic reforge): If the existing app is large, call read_loop_md and use the workspace tools. The workspace is seeded with the existing index.html. Preserve behavior, then call finish.';
         if (isCodeModeEnabled()) system += '\nCODE MODE: run_program is available as a workspace tool — it runs a JS script that orchestrates many workspace tools in one turn (loops, parallel calls, branching on a tool result) via forge.tools.run(name, args) + forge.finish(result); the return value is fed back to you. Use it ONLY to orchestrate tool calls you would otherwise repeat: static files you can write now (index.html, CSS, JS modules, already-computed data) go through fs_write directly, never wrapped in run_program, and a single tool call is a direct tool call. See CODEMODE.md (loaded after read_loop_md) for the one rule and a worked 10-image example.';
@@ -22585,9 +22592,8 @@ Return complete html, not a diff.`;
       }
       const offlineReforge = backendForRuntime(getAiRuntime()) === 'litertlm';
       if (offlineReforge) {
-        system = offlineWorkspaceMode
-          ? 'You are Forge, editing an existing single-file mobile app in Forge’s workspace. Preserve its purpose, behavior, screens, controls, storage keys, and identity. Update only necessary ForgeHost API calls. Use the tiny workspace protocol, inspect the seeded index.html, make minimal safe edits, and finish. Do not rewrite the whole app unless required.'
-          : TINY_MODEL_PROMPT + '\nPreserve the existing app purpose, behavior, controls, storage keys, and identity. Update only necessary ForgeHost API calls. Return the complete updated standalone HTML inside the required JSON.';
+        const offlineProfilePrompt = promptProfile === 'offline' ? offlineModelSystemPrompt(offlineProfileId) : systemPromptForProfile(promptProfile);
+        system = offlineProfilePrompt + '\n\nREFORGE: Preserve the app purpose, screens, behavior, controls, storage keys, and identity. Change only requested behavior and necessary host compatibility. Return the complete updated document in the strict JSON format.';
       }
       const compactReforgePrompt = offlineReforge
         ? `Update “${app?.title || 'Untitled'}” (${app?.summary || 'no summary'}) for latest ForgeHost. Preserve behavior, screens, controls, storage keys and identity. Only update ForgeHost API integrations. ${wantCar ? 'Keep AAForge compatibility.' : 'Keep standard phone-app behavior.'}${offlineWorkspaceMode ? ' The current HTML is seeded in the builder workspace; read it, make minimal edits, and finish the app.' : '\nExisting app HTML to preserve and update:\n' + String(app?.html || '')}`
@@ -22605,13 +22611,13 @@ Return complete html, not a diff.`;
       } catch (_) {}
 
       let raw;
-      if ((offlineWorkspaceMode || (!offlineReforge && (promptProfile === 'tiny' ? isAgenticLoopEnabled() : (isAgenticLoopEnabled() || isCodeModeEnabled())))) && raw == null) {
+      if (!offlineReforge && (promptProfile === 'tiny' ? isAgenticLoopEnabled() : (isAgenticLoopEnabled() || isCodeModeEnabled())) && raw == null) {
         const built = await runBuilderLoop({
           msgs, signal: abortController?.signal, wantCar, status: (s) => setPreviewStatus(s, ''),
           workspaceSeed: app?.html || null,
           researchEnabled: promptProfile === 'tiny' ? false : isBuilderResearchEnabled(),
           askEnabled: false,
-          tinyLoop: offlineReforge || promptProfile === 'tiny',
+          tinyLoop: promptProfile === 'tiny',
         });
         if (built?.app) {
           const parsed = built.app;
@@ -24521,16 +24527,12 @@ confirmSideEffects=${s.confirmSideEffects}: if true, confirm() before risk confi
       if (localOffline && isPlayFlavor()) {
         throw new Error('Offline model app building and reforging are temporarily disabled in the Google Play version. Choose a cloud provider to build apps.');
       }
-      let offlineBuilderMode = false;
-      if (localOffline) {
-        const catalog = await LiteRtLmBridge.getCatalog();
-        const model = (catalog.models || []).find(item => item.id === catalog.activeModelId);
-        offlineBuilderMode = !!model?.toolCallingSupported;
-      }
-      const promptProfile = localOffline ? 'tiny' : getPromptProfile(activeProviderId, el.model?.value);
-      let system = systemPromptForProfile(promptProfile);
+      const offlineBuilderMode = false;
+      const offlineProfileId = localOffline ? offlineModelProfileId((await LiteRtLmBridge.getCatalog())?.activeModelId) : '';
+      const promptProfile = getEffectiveForgePromptProfile(activeProviderId, el.model?.value);
+      let system = localOffline && promptProfile === 'offline' ? offlineModelSystemPrompt(offlineProfileId) : systemPromptForProfile(promptProfile);
       if (promptProfile === 'tiny') {
-        if (!localOffline) system += '\n\nTINY SINGLE-SHOT PROMPT:\n' + await getTinyPromptMd();
+        system += '\n\nTINY SINGLE-SHOT PROMPT:\n' + await getTinyPromptMd();
         if (offlineBuilderMode || isAgenticLoopEnabled()) system += '\n\nTINY LOOP OPTION: Call read_tiny_loop for workspace builds. Forge will provide TINY_LOOP.md and only fs_read, fs_write, and finish; use the workspace and finish with the complete app.';
       }
       genLog('info', 'prompt profile · ' + promptProfile);

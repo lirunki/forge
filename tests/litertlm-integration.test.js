@@ -33,7 +33,7 @@ test('LiteRT-LM is a native-only provider and keeps cloud providers intact', () 
   assert.match(html, /Avoid injecting source twice; the user turn carries it only for single-shot edits/);
   assert.match(html, /current HTML is seeded in the builder workspace/);
   assert.match(html, /Math\.min\(opts\.maxTokens, Math\.floor\(Number\(model\.contextTokens\) \* 0\.25\)\)/);
-  assert.match(html, /backendForRuntime\(getAiRuntime\(\)\) === 'litertlm' \? 'tiny'/);
+  assert.match(html, /const promptProfile = getEffectiveForgePromptProfile\(activeProviderId, el\.model\?\.value\)/);
   assert.match(html, /This request still exceeds the selected Offline model's/);
   assert.match(html, /This existing app is too large to reforge/);
   assert.match(html, /Tool output shortened to fit the selected offline model context/);
@@ -56,7 +56,7 @@ test('large LiteRT-LM histories are pruned before native conversation creation',
   assert.match(html, /request\.promptToolCallId/);
   assert.match(html, /Tool output shortened to fit the selected offline model context/);
   assert.match(html, /This request still exceeds the selected Offline model's/);
-  assert.match(html, /backendForRuntime\(getAiRuntime\(\)\) === 'litertlm' \? 'tiny'/);
+  assert.match(html, /const promptProfile = getEffectiveForgePromptProfile\(activeProviderId, el\.model\?\.value\)/);
   assert.match(html, /offlineSingleShotSource/);
   assert.match(html, /let history = localOffline \? \[\]/);
   assert.match(html, /Math\.min\(opts\.maxTokens, Math\.floor\(Number\(model\.contextTokens\) \* 0\.25\)\)/);
@@ -283,6 +283,11 @@ test('accelerator initialization tries GPU before optional CPU fallback', () => 
   assert.match(engine, /Backend\.CPU\(\)/);
   assert.match(engine, /REQUEST_TIMEOUT_SECONDS = 120L/);
   assert.match(engine, /MAX_OUTPUT_TOKENS = 1024/);
+  assert.match(html, /providerId === 'litertlm' \? 'offline' : recommendedPromptProfile\(model\)/);
+  assert.match(html, /el\.promptProfile\.disabled = false/);
+  assert.match(html, /el\.promptProfile\.disabled = localOffline/);
+  assert.match(html, /offlineReforge && promptProfile === 'offline'/);
+  assert.match(html, /localOffline && promptProfile === 'offline'/);
   assert.match(engine, /"enable_thinking" to false/);
   assert.match(engine, /extraContext = extraContext/);
   assert.match(engine, /channels: \$channelNames/);
