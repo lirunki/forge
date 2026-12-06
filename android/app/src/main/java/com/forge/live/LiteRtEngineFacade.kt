@@ -28,7 +28,6 @@ import java.util.concurrent.atomic.AtomicBoolean
 /** LiteRT-LM inference serialized over the selected, reusable native Engine. */
 object LiteRtEngineFacade {
     private const val REQUEST_TIMEOUT_SECONDS = 120L
-    private const val MAX_OUTPUT_TOKENS = 1024
     // A worker blocked in a native async send must not block the queue forever. The lock below
     // serializes actual access to the shared Engine; timed-out workers release it when they return.
     private val executor = Executors.newCachedThreadPool()
@@ -39,6 +38,8 @@ object LiteRtEngineFacade {
     @Volatile private var sharedEngine: Engine? = null
     @Volatile private var sharedModelPath: String? = null
     @Volatile private var sharedBackend: String = "CPU"
+    @Volatile private var sharedContextTokens: Int = 0
+    @Volatile private var sharedDynamicContext: Boolean = false
 
     private class RequestState(
         val requestId: String,
@@ -69,6 +70,7 @@ object LiteRtEngineFacade {
         supportsAudioInput: Boolean,
         supportsToolCalling: Boolean,
         contextTokens: Int,
+        dynamicContext: Boolean,
         cacheBaseDir: String,
         allowCpuFallback: Boolean,
         onProgress: (String) -> Unit,
@@ -78,7 +80,7 @@ object LiteRtEngineFacade {
             executor.execute {
                 synchronized(conversationLock) {
                     try {
-                        if (sharedEngine != null && sharedModelPath == modelPath) {
+                        if (sharedEngine != null && sharedModelPath == modelPath && sharedContextTokens == contextTokens && sharedDynamicContext == dynamicContext) {
                             complete(sharedBackend, null)
                             return@synchronized
                         }
@@ -92,7 +94,7 @@ object LiteRtEngineFacade {
                                 backend = Backend.GPU(),
                                 visionBackend = if (supportsImageInput) Backend.GPU() else null,
                                 audioBackend = if (supportsAudioInput) Backend.CPU() else null,
-                                maxNumTokens = contextTokens.takeIf { it > 0 },
+                                maxNumTokens = contextTokens.takeIf { dynamicContext && it > 0 },
                                 cacheDir = ensureCacheDir(cacheBaseDir, modelPath),
                             )).also { it.initialize() }
                         } catch (gpuError: Throwable) {
@@ -106,13 +108,15 @@ object LiteRtEngineFacade {
                                 backend = Backend.CPU(),
                                 visionBackend = if (supportsImageInput) Backend.CPU() else null,
                                 audioBackend = if (supportsAudioInput) Backend.CPU() else null,
-                                maxNumTokens = contextTokens.takeIf { it > 0 },
+                                maxNumTokens = contextTokens.takeIf { dynamicContext && it > 0 },
                                 cacheDir = ensureCacheDir(cacheBaseDir, modelPath),
                             )).also { it.initialize() }
                         }
                         sharedEngine = candidate
                         sharedModelPath = modelPath
                         sharedBackend = backendName
+                        sharedContextTokens = contextTokens
+                        sharedDynamicContext = dynamicContext
                         complete(backendName, null)
                     } catch (error: Throwable) {
                         complete(null, error.message ?: "LiteRT-LM could not load this model")
@@ -150,6 +154,8 @@ object LiteRtEngineFacade {
         sharedEngine = null
         sharedModelPath = null
         sharedBackend = "CPU"
+        sharedContextTokens = 0
+        sharedDynamicContext = false
     }
 
     @JvmStatic
@@ -176,6 +182,8 @@ object LiteRtEngineFacade {
         supportsImageInput: Boolean,
         supportsAudioInput: Boolean,
         contextTokens: Int,
+        dynamicContext: Boolean,
+        maxOutputTokens: Int,
         cacheBaseDir: String,
         allowCpuFallback: Boolean,
         onProgress: (String) -> Unit,
@@ -216,7 +224,7 @@ object LiteRtEngineFacade {
                             requests.remove(requestId, state)
                             return@execute
                         }
-                        var activeEngine = sharedEngine.takeIf { it != null && sharedModelPath == modelPath }
+                        var activeEngine = sharedEngine.takeIf { it != null && sharedModelPath == modelPath && sharedContextTokens == contextTokens && sharedDynamicContext == dynamicContext }
                         if (activeEngine == null) {
                             closeSharedEngine()
                             var initializationError: Throwable? = null
@@ -227,13 +235,15 @@ object LiteRtEngineFacade {
                                     backend = Backend.GPU(),
                                     visionBackend = if (supportsImageInput) Backend.GPU() else null,
                                     audioBackend = if (supportsAudioInput) Backend.CPU() else null,
-                                    maxNumTokens = contextTokens.takeIf { it > 0 },
+                                    maxNumTokens = contextTokens.takeIf { dynamicContext && it > 0 },
                                     cacheDir = ensureCacheDir(cacheBaseDir, modelPath),
                                 ))
                                 candidate.initialize()
                                 sharedEngine = candidate
                                 sharedModelPath = modelPath
                                 sharedBackend = "GPU"
+                                sharedContextTokens = contextTokens
+                                sharedDynamicContext = dynamicContext
                                 activeEngine = candidate
                             } catch (error: Throwable) {
                                 initializationError = error
@@ -247,13 +257,15 @@ object LiteRtEngineFacade {
                                     backend = Backend.CPU(),
                                     visionBackend = if (supportsImageInput) Backend.CPU() else null,
                                     audioBackend = if (supportsAudioInput) Backend.CPU() else null,
-                                    maxNumTokens = contextTokens.takeIf { it > 0 },
+                                    maxNumTokens = contextTokens.takeIf { dynamicContext && it > 0 },
                                     cacheDir = ensureCacheDir(cacheBaseDir, modelPath),
                                 ))
                                 cpu.initialize()
                                 sharedEngine = cpu
                                 sharedModelPath = modelPath
                                 sharedBackend = "CPU fallback"
+                                sharedContextTokens = contextTokens
+                                sharedDynamicContext = dynamicContext
                                 activeEngine = cpu
                             }
                         }
@@ -262,7 +274,7 @@ object LiteRtEngineFacade {
                         state.backend = sharedBackend
                         if (state.finished.get()) return@execute
                         val effectiveContextTokens = if (contextTokens > 0) contextTokens else 2048
-                        val requestMaxOutputTokens = maxOf(128, minOf(MAX_OUTPUT_TOKENS, effectiveContextTokens / 4))
+                        val requestMaxOutputTokens = if (maxOutputTokens > 0) maxOutputTokens.coerceIn(1, effectiveContextTokens) else effectiveContextTokens
                         onProgress("Model loaded on ${state.backend}; streaming response (up to $requestMaxOutputTokens tokens)…")
                         val parsedHistory = parseHistory(historyJson, supportsToolCalling, supportsImageInput, supportsAudioInput)
                         val tools = parseTools(toolsJson, supportsToolCalling)

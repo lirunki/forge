@@ -1557,6 +1557,11 @@ termux-reload-settings</div>
             <strong>Offline models</strong>
             <button class="btn secondary small" id="btnLiteRtCatalog" type="button">Choose model</button>
             <span id="litertlmSelectedModel" class="field-hint" style="display:block;margin-top:0.45rem;"></span>
+            <div class="row2" style="margin-top:0.55rem;">
+              <div><label for="litertlmContextOverride">Context tokens override (optional)</label><input id="litertlmContextOverride" type="number" min="128" max="262144" step="128" placeholder="Model default" /></div>
+              <div><label for="litertlmOutputOverride">Max output tokens override (optional)</label><input id="litertlmOutputOverride" type="number" min="1" max="262144" step="128" placeholder="Use model context" /></div>
+            </div>
+            <p id="litertlmContextHint" class="field-hint" style="margin:0.2rem 0 0;">By default Forge uses the model bundle’s published context. Context overrides apply only when the LiteRT-LM artifact reports dynamic context; output is otherwise allowed up to the selected context size.</p>
             <span id="playOfflineForgeNotice" class="field-hint hidden" style="display:block;margin-top:0.45rem;color:var(--warn,#fbbf24);">Offline model chat is available, but building or reforging apps with offline models is temporarily disabled in the Google Play version. Choose a cloud provider to build apps.</span>
           </div>
           <div id="litertlmCatalogModal" class="hidden" style="position:fixed;inset:0;z-index:16000;background:rgba(0,0,0,.74);display:grid;place-items:center;padding:1rem;">
@@ -6610,6 +6615,8 @@ termux-reload-settings</div>
       termuxSetupDone: 'forge_termux_setup_done_v1',
       genTimeout: 'forge_gen_timeout_v1',
       genMaxTokens: 'forge_gen_max_tokens_v1',
+      liteRtContextTokens: 'forge_litert_context_tokens_v1',
+      liteRtOutputTokens: 'forge_litert_output_tokens_v1',
       reasoningPrefs: 'forge_reasoning_prefs_v1',
       promptProfiles: 'forge_prompt_profiles_v1',
       promptProfilesFetchedAt: 'forge_prompt_profiles_fetched_at_v1',
@@ -7143,6 +7150,9 @@ termux-reload-settings</div>
       providerHint: document.getElementById('providerHint'),
       litertlmControls: document.getElementById('litertlmControls'),
       litertlmSelectedModel: document.getElementById('litertlmSelectedModel'),
+      litertlmContextOverride: document.getElementById('litertlmContextOverride'),
+      litertlmOutputOverride: document.getElementById('litertlmOutputOverride'),
+      litertlmContextHint: document.getElementById('litertlmContextHint'),
       litertlmCatalogModal: document.getElementById('litertlmCatalogModal'),
       litertlmDeviceInfo: document.getElementById('litertlmDeviceInfo'),
       litertlmModelList: document.getElementById('litertlmModelList'),
@@ -8147,6 +8157,16 @@ termux-reload-settings</div>
       refreshLiteRtCatalog().catch(error => setLiteRtStatus(error?.message || error, true));
     }
     function closeLiteRtCatalog() { el.litertlmCatalogModal?.classList.add('hidden'); }
+    for (const [input, key] of [[el.litertlmContextOverride, LS.liteRtContextTokens], [el.litertlmOutputOverride, LS.liteRtOutputTokens]]) {
+      if (!input) continue;
+      const saved = localStorage.getItem(key);
+      if (saved) input.value = saved;
+      input.addEventListener('change', () => {
+        const value = parseInt(input.value || '', 10);
+        if (!Number.isFinite(value) || value <= 0) localStorage.removeItem(key);
+        else localStorage.setItem(key, String(value));
+      });
+    }
     async function refreshLiteRtCatalog() {
       const [catalog, device] = await Promise.all([LiteRtLmBridge.getCatalog(), LiteRtLmBridge.getDeviceInfo()]);
       const ram = Number(device.availableRamBytes || 0);
@@ -8156,6 +8176,16 @@ termux-reload-settings</div>
       if (!liteRtRuntimeSupported) setLiteRtStatus('Inference unavailable: this device ABI is not supported by the bundled LiteRT-LM runtime.', true);
       el.litertlmFolderStatus.textContent = 'Models download from a reviewed Forge catalog, are verified by SHA-256, and stay in app-private storage.';
       const models = Array.isArray(catalog.models) ? catalog.models : [];
+      const activeModel = models.find(model => model.id === catalog.activeModelId);
+      const publishedContext = Number(activeModel?.runtimeMaxContextTokens) > 0 ? Number(activeModel.runtimeMaxContextTokens) : Number(activeModel?.contextTokens || 0);
+      if (el.litertlmContextOverride) {
+        el.litertlmContextOverride.disabled = false;
+        el.litertlmContextOverride.max = String(publishedContext || 262144);
+        el.litertlmContextOverride.placeholder = activeModel ? `Model default (${publishedContext || 'runtime'})` : 'Choose model first';
+      }
+      if (el.litertlmContextHint) el.litertlmContextHint.textContent = activeModel
+        ? `Set a lower context limit for this model${publishedContext > 0 ? ` (up to ${publishedContext.toLocaleString()} tokens)` : ''}. Leave blank to use the model default.`
+        : 'Choose an offline model to see its maximum context. A lower limit can reduce memory use.';
       el.litertlmModelList.replaceChildren();
       for (const model of models) {
         const card = document.createElement('div');
@@ -8199,7 +8229,7 @@ termux-reload-settings</div>
           choose.addEventListener('click', async () => {
             choose.disabled = true; choose.textContent = 'Loading…'; setLiteRtStatus('Verifying and loading model into memory. This may take a while the first time…');
             try {
-              const loaded = await LiteRtLmBridge.selectModel({ modelId: model.id });
+              const loaded = await LiteRtLmBridge.selectModel({ modelId: model.id, maxContextTokens: parseInt(el.litertlmContextOverride?.value || localStorage.getItem(LS.liteRtContextTokens) || '', 10) || 0 });
               el.litertlmSelectedModel.textContent = model.name;
               if (currentProviderId() !== 'litertlm') switchProvider('litertlm', { fromUser: true });
               await refreshLiteRtCatalog();
@@ -20861,9 +20891,25 @@ Rules: inline all CSS and JavaScript; no external libraries or URLs; use plain J
       return liteRtEstimateTokens(request.systemPrompt) + historyTokens + promptTokens + toolTokens + 96;
     }
 
+    function liteRtEffectiveContext(model) {
+      const published = Number(model?.runtimeMaxContextTokens) > 0 ? Number(model.runtimeMaxContextTokens) : Number(model?.contextTokens);
+      const override = parseInt(el.litertlmContextOverride?.value || localStorage.getItem(LS.liteRtContextTokens) || '', 10);
+      return Number.isFinite(override) && override >= 128 && (!published || override <= published)
+        ? override : (published > 0 ? published : 2048);
+    }
+
+    function liteRtOutputOverrideTokens(contextTokens) {
+      const override = parseInt(el.litertlmOutputOverride?.value || localStorage.getItem(LS.liteRtOutputTokens) || '', 10);
+      return Number.isFinite(override) && override > 0 ? Math.min(override, contextTokens) : 0;
+    }
+
+    function liteRtMaxOutputTokens(contextTokens) {
+      return liteRtOutputOverrideTokens(contextTokens) || contextTokens;
+    }
+
     function fitLiteRtRequestToContext(request, tools, model) {
-      const contextTokens = Number(model?.contextTokens) > 0 ? Number(model.contextTokens) : 2048;
-      const outputReserve = Math.min(1024, Math.max(256, Math.floor(contextTokens * 0.25)));
+      const contextTokens = liteRtEffectiveContext(model);
+      const outputReserve = liteRtOutputOverrideTokens(contextTokens) || Math.floor(contextTokens * 0.25);
       const inputTokenBudget = Math.max(128, contextTokens - outputReserve - Math.max(96, Math.floor(contextTokens * 0.06)));
       let removed = 0;
       const preserveInitialTask = /\bYou are Forge\b/i.test(request.systemPrompt || '');
@@ -20965,6 +21011,8 @@ Rules: inline all CSS and JavaScript; no external libraries or URLs; use plain J
           // text-only models must still work even when the host supplies agent tools.
           tools: model.toolCallingSupported ? (tools || []) : [],
           streamId: requestId,
+          maxContextTokens: parseInt(el.litertlmContextOverride?.value || localStorage.getItem(LS.liteRtContextTokens) || '', 10) || 0,
+          maxOutputTokens: liteRtMaxOutputTokens(liteRtEffectiveContext(model)),
           allowCpuFallback: el.litertlmCpuFallback?.checked !== false && localStorage.getItem('forge_litert_cpu_fallback_v1') !== '0',
         });
         return result;
@@ -24237,7 +24285,7 @@ confirmSideEffects=${s.confirmSideEffects}: if true, confirm() before risk confi
       if (backendForRuntime(getAiRuntime()) === 'litertlm') {
         const catalog = await LiteRtLmBridge.getCatalog();
         const model = (catalog.models || []).find(item => item.id === catalog.activeModelId);
-        if (model?.contextTokens) opts.maxTokens = Math.max(128, Math.min(opts.maxTokens, Math.floor(Number(model.contextTokens) * 0.25)));
+        if (model?.contextTokens) opts.maxTokens = Math.min(opts.maxTokens, liteRtMaxOutputTokens(liteRtEffectiveContext(model)));
       }
       if (backendForRuntime(getAiRuntime()) === 'gemini') {
         return await geminiGenerateContent(messages, signal, opts);
@@ -24627,7 +24675,7 @@ confirmSideEffects=${s.confirmSideEffects}: if true, confirm() before risk confi
       if (backendForRuntime(getAiRuntime()) === 'litertlm') {
         const catalog = await LiteRtLmBridge.getCatalog();
         const model = (catalog.models || []).find(item => item.id === catalog.activeModelId);
-        if (model?.contextTokens) generationMaxTokens = Math.max(128, Math.min(generationMaxTokens, Math.floor(Number(model.contextTokens) * 0.25)));
+        if (model?.contextTokens) generationMaxTokens = Math.min(generationMaxTokens, liteRtMaxOutputTokens(liteRtEffectiveContext(model)));
       }
       if (raw == null) {
         if (isGeminiHostProvider() && attachments?.length) {

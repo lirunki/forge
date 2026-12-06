@@ -236,16 +236,16 @@ public final class LiteRtLmBridgePlugin extends Plugin {
             true, true, true, 32768
         ),
         new Model(
-            "lfm3-1-7b-mixed-int4-2048",
-            "LFM3 1.7B · mixed INT4 · 2K context",
+            "lfm3-1-7b-mixed-int4-4096",
+            "LFM3 1.7B · mixed INT4 · 4K context",
             "litert-community/LFM3-1.7B-LiteRT",
             "4c387e3895080664c3408e480b8c82fcfa425394",
-            "LFM3-1.7B_mixed_int4_ekv2048.litertlm",
-            1441620928L,
-            "0400d8ffdb00e4bbe1209120e2c7baf05322a8c900839b0a94cc28f599011196",
+            "LFM3-1.7B_mixed_int4_ekv4096.litertlm",
+            1441693696L,
+            "662dd1c3d844081ccfaaac8ee26daf477788f08aedbc7588d52465296064de64",
             "LFM Open License v1.0 (commercial-use threshold applies)",
-            "Text chat · mixed INT4 · 2K context · tool calls are XML text; device behavior untested",
-            true, false, false, 2048
+            "Text chat · mixed INT4 · 4K context · tool calls are XML text; device behavior untested",
+            true, false, false, 4096
         ),
     };
 
@@ -304,6 +304,40 @@ public final class LiteRtLmBridgePlugin extends Plugin {
         }
     }
 
+    private static final class RuntimeContextInfo {
+        final int maxTokens;
+        final boolean dynamic;
+        RuntimeContextInfo(int maxTokens, boolean dynamic) { this.maxTokens = maxTokens; this.dynamic = dynamic; }
+    }
+
+    private RuntimeContextInfo readRuntimeContextInfo(File modelFile) {
+        Object info = null;
+        try {
+            Class<?> modelInfoClass = Class.forName("com.google.ai.edge.litertlm.ModelInfo");
+            info = modelInfoClass.getMethod("from", String.class).invoke(null, modelFile.getAbsolutePath());
+            int maxTokens = ((Number) modelInfoClass.getMethod("maxContextTokens").invoke(info)).intValue();
+            boolean dynamic = (Boolean) modelInfoClass.getMethod("isDynamicContext").invoke(info);
+            return new RuntimeContextInfo(maxTokens, dynamic);
+        } catch (Exception ignored) {
+            return new RuntimeContextInfo(0, false);
+        } finally {
+            if (info instanceof AutoCloseable) {
+                try { ((AutoCloseable) info).close(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    private int configuredContextTokens(Model model, RuntimeContextInfo runtime, int requested) throws Exception {
+        int maxTokens = runtime.maxTokens > 0 ? runtime.maxTokens : model.contextTokens;
+        if (requested > 0) {
+            if (requested < 128 || requested > 131072 || (maxTokens > 0 && requested > maxTokens)) {
+                throw new Exception("Context limit must be 128–" + (maxTokens > 0 ? maxTokens : 131072) + " tokens for this model.");
+            }
+            return requested;
+        }
+        return maxTokens;
+    }
+
     @PluginMethod
     public void getCatalog(PluginCall call) {
         call.setKeepAlive(true);
@@ -311,7 +345,21 @@ public final class LiteRtLmBridgePlugin extends Plugin {
             refreshRemoteCatalogIfDue();
             Model[] models = currentModels();
             JSArray items = new JSArray();
-            for (Model model : models) items.put(model.json(findModelFile(model) != null, isActive(model.id)));
+            for (Model model : models) {
+                JSObject item = model.json(findModelFile(model) != null, isActive(model.id));
+                File file = findModelFile(model);
+                if (file != null) {
+                    RuntimeContextInfo runtime = readRuntimeContextInfo(file);
+                    item.put("runtimeMaxContextTokens", runtime.maxTokens);
+                    item.put("runtimeContextDynamic", runtime.dynamic);
+                    item.put("contextSource", runtime.maxTokens > 0 ? "litertlm-model-info" : "catalog-metadata");
+                } else {
+                    item.put("runtimeMaxContextTokens", 0);
+                    item.put("runtimeContextDynamic", false);
+                    item.put("contextSource", "catalog-metadata");
+                }
+                items.put(item);
+            }
             JSObject result = new JSObject();
             result.put("models", items);
             result.put("storageLocationChosen", false);
@@ -518,8 +566,12 @@ public final class LiteRtLmBridgePlugin extends Plugin {
             INFERENCE_IO.execute(() -> {
             try {
                 File file = requireVerifiedModel(model);
+                RuntimeContextInfo runtimeContext = readRuntimeContextInfo(file);
+                int contextTokens = configuredContextTokens(model, runtimeContext, call.getInt("maxContextTokens", 0));
+                int maxOutputTokens = call.getInt("maxOutputTokens", 0);
                 LiteRtEngineFacade.generate(requestId, file.getAbsolutePath(), systemPrompt, historyJson, prompt,
-                    promptRole, promptContentJson, toolsJson, model.supportsToolCalling(), model.supportsImageInput(), model.supportsAudioInput(), model.contextTokens,
+                    promptRole, promptContentJson, toolsJson, model.supportsToolCalling(), model.supportsImageInput(), model.supportsAudioInput(), contextTokens,
+                    runtimeContext.dynamic, maxOutputTokens,
                     new File(getContext().getCacheDir(), "litertlm-cache").getAbsolutePath(), allowFallback,
                     status -> {
                         JSObject event = new JSObject(); event.put("streamId", requestId); event.put("status", status);
@@ -589,7 +641,10 @@ public final class LiteRtLmBridgePlugin extends Plugin {
                 File file = requireVerifiedModel(model);
                 preferences().edit().remove(ACTIVE_KEY).apply();
                 notifyListeners("localModelProgress", new JSObject().put("modelId", model.id).put("status", "Loading model into memory…"));
-                LiteRtEngineFacade.warmModel(file.getAbsolutePath(), model.supportsImageInput(), model.supportsAudioInput(), model.supportsToolCalling(), model.contextTokens,
+                RuntimeContextInfo runtimeContext = readRuntimeContextInfo(file);
+                int contextTokens = configuredContextTokens(model, runtimeContext, call.getInt("maxContextTokens", 0));
+                LiteRtEngineFacade.warmModel(file.getAbsolutePath(), model.supportsImageInput(), model.supportsAudioInput(), model.supportsToolCalling(), contextTokens,
+                    runtimeContext.dynamic,
                     new File(getContext().getCacheDir(), "litertlm-cache").getAbsolutePath(), true,
                     status -> {
                         notifyListeners("localModelProgress", new JSObject().put("modelId", model.id).put("status", status));
