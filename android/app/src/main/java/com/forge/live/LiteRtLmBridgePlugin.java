@@ -236,6 +236,30 @@ public final class LiteRtLmBridgePlugin extends Plugin {
             "Text chat · mixed INT4 · 10,240-token fixed cache · CPU runtime smoke-tested at 4,217 tokens; device/GPU behavior untested",
             true, false, false, 10240
         ),
+        new Model(
+            "qwen35-08b-int8-20480",
+            "Qwen3.5 0.8B · INT8 · 20K cache (text decoder)",
+            "lirunki/Qwen3.5-0.8B-LiteRT-20K",
+            "5e7fd5c901ec66793deaa1004390bb5e81a2123f",
+            "Qwen3.5-0.8B_int8_ekv20480.litertlm",
+            790626304L,
+            "76b1362a28d0784bcedc06e92ab4b4e7285575a0203b403a24f7718dc3911895",
+            "Apache-2.0",
+            "Text chat · INT8 · 20,480-token fixed cache · CPU runtime smoke-tested at 6,008 tokens; text decoder only (no verified image input)",
+            true, false, false, 20480
+        ),
+        new Model(
+            "qwen3-4b-mixed-int4-20480",
+            "Qwen3 4B · mixed INT4 · 20K cache",
+            "lirunki/Qwen3-4B-LiteRT-20K",
+            "582b8e8fbb8d2ba451184db9f9a35aa6b4e4032c",
+            "Qwen3-4B_mixed_int4_ekv20480.litertlm",
+            2273165312L,
+            "17f224b0eaedfffca48059762eac9e2977b0edd65076b59087fa4e32ba909cec",
+            "Apache-2.0",
+            "Text chat · mixed INT4 block-32 · 20,480-token fixed cache · CPU runtime smoke-tested at 6,008 tokens; device/GPU behavior untested",
+            true, false, false, 20480
+        ),
     };
 
     private static final class Model {
