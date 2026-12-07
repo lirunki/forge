@@ -189,17 +189,6 @@ public final class LiteRtLmBridgePlugin extends Plugin {
             "Image input at 672×672 · image question-answering/chat · measured 775 MiB peak on Galaxy S26 text path"
         ),
         new Model(
-            "lfm3-audio-2b-int4",
-            "LFM3 Audio 2B · INT4",
-            "litert-community/LFM3-Audio-2B-LiteRT",
-            "8e14ffaac0c75cc4cc806ba6085071ee018d4fef",
-            "lfm3-audio-2b_int4_b128_c2048_h30.litertlm",
-            1531232624L,
-            "5168b79a795d1737e789f22a84f5830e808f45a3ba2d3a02099b4d291bda4f02",
-            "LFM Open License v1.0 (custom; commercial-use threshold applies)",
-            "Instruct audio-language · 16 kHz mono WAV input · text response; speech output requires extra models and is not included"
-        ),
-        new Model(
             "qwen25-coder-7b-wi4",
             "Qwen2.5 Coder 7B · INT4",
             "Uranos8685/qwen2.5-coder-7b-it-dynamic_wi4_afp32",
@@ -236,18 +225,6 @@ public final class LiteRtLmBridgePlugin extends Plugin {
             true, true, true, 32768
         ),
         new Model(
-            "lfm3-1-7b-mixed-int4-4096",
-            "LFM3 1.7B · mixed INT4 · 4K context",
-            "litert-community/LFM3-1.7B-LiteRT",
-            "4c387e3895080664c3408e480b8c82fcfa425394",
-            "LFM3-1.7B_mixed_int4_ekv4096.litertlm",
-            1441693696L,
-            "662dd1c3d844081ccfaaac8ee26daf477788f08aedbc7588d52465296064de64",
-            "LFM Open License v1.0 (commercial-use threshold applies)",
-            "Text chat · mixed INT4 · 4K context · tool calls are XML text; device behavior untested",
-            true, false, false, 4096
-        ),
-        new Model(
             "lfm3-1-7b-mixed-int4-10240",
             "LFM3 1.7B · mixed INT4 · 10K cache",
             "lirunki/LFM3-1.7B-LiteRT-10K",
@@ -271,7 +248,7 @@ public final class LiteRtLmBridgePlugin extends Plugin {
             this(id, name, repo, revision, file, bytes, sha256, license, capabilities,
                 !id.startsWith("qwen3-06b-"),
                 id.equals("qwen35-08b-vl-int8") || id.equals("mage-vl-47b-int4") || id.equals("qwen2-vl-2b-int4") || id.equals("gemma4-e4b-litert"),
-                id.equals("lfm3-audio-2b-int4") || id.equals("gemma4-e4b-litert"), contextWindowFor(id));
+                id.equals("gemma4-e4b-litert"), contextWindowFor(id));
         }
         Model(String id, String name, String repo, String revision, String file, long bytes,
               String sha256, String license, String capabilities, boolean instruct, boolean image, boolean audio) {
@@ -287,7 +264,7 @@ public final class LiteRtLmBridgePlugin extends Plugin {
         private static int contextWindowFor(String id) {
             if (id.startsWith("qwen3-06b-")) return 1280;
             if (id.equals("smollm2-360m-instruct")) return 0; // Bundle card does not publish the LiteRT cache limit.
-            if (id.equals("mage-vl-47b-int4") || id.equals("lfm3-audio-2b-int4")) return 2048;
+            if (id.equals("mage-vl-47b-int4")) return 2048;
             if (id.equals("qwen25-coder-7b-wi4")) return 4096;
             if (id.equals("gemma4-e4b-litert")) return 32768;
             if (id.equals("qwen25-15b-q8") || id.equals("qwen3-17b-int4") || id.equals("qwen3-4b-int4")
