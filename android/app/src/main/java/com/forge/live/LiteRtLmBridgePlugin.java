@@ -247,6 +247,18 @@ public final class LiteRtLmBridgePlugin extends Plugin {
             "Text chat · mixed INT4 · 4K context · tool calls are XML text; device behavior untested",
             true, false, false, 4096
         ),
+        new Model(
+            "lfm3-1-7b-mixed-int4-10240",
+            "LFM3 1.7B · mixed INT4 · 10K cache",
+            "lirunki/LFM3-1.7B-LiteRT-10K",
+            "3e924df0d57f47ebfb497681db386b008c02b02a",
+            "LFM3-1.7B_mixed_int4_ekv10240.litertlm",
+            1444790592L,
+            "6aca27d269439d57d2eb1dc29b53d326d492c18a3df7c02cd80cb7dab8e5a626",
+            "LFM Open License v1.0 (commercial-use threshold applies)",
+            "Text chat · mixed INT4 · 10,240-token fixed cache · CPU runtime smoke-tested at 4,217 tokens; device/GPU behavior untested",
+            true, false, false, 10240
+        ),
     };
 
     private static final class Model {
@@ -340,9 +352,19 @@ public final class LiteRtLmBridgePlugin extends Plugin {
 
     @PluginMethod
     public void getCatalog(PluginCall call) {
+        getCatalog(call, false);
+    }
+
+    @PluginMethod
+    public void refreshCatalog(PluginCall call) {
+        getCatalog(call, true);
+    }
+
+    private void getCatalog(PluginCall call, boolean forceRefresh) {
         call.setKeepAlive(true);
         IO.execute(() -> {
-            refreshRemoteCatalogIfDue();
+            String refreshError = forceRefresh ? refreshRemoteCatalogNow() : "";
+            if (!forceRefresh) refreshRemoteCatalogIfDue();
             Model[] models = currentModels();
             JSArray items = new JSArray();
             for (Model model : models) {
@@ -366,6 +388,7 @@ public final class LiteRtLmBridgePlugin extends Plugin {
             result.put("activeModelId", preferences().getString(ACTIVE_KEY, ""));
             result.put("catalogSource", preferences().contains(CATALOG_JSON_KEY) ? "forge-github" : "built-in-default");
             result.put("catalogCheckedAt", preferences().getLong(CATALOG_REFRESH_KEY, 0L));
+            result.put("catalogRefreshError", refreshError);
             call.resolve(result);
         });
     }
@@ -375,15 +398,32 @@ public final class LiteRtLmBridgePlugin extends Plugin {
         synchronized (CATALOG_LOCK) {
             long now = System.currentTimeMillis();
             if (now - prefs.getLong(CATALOG_REFRESH_KEY, 0L) < CATALOG_REFRESH_INTERVAL_MS) return;
-            // Commit the attempt time before network I/O, so failures/restarts still obey the daily limit.
-            if (!prefs.edit().putLong(CATALOG_REFRESH_KEY, now).commit()) return;
-            try {
-                String json = fetchRemoteCatalog();
-                Model[] parsed = parseRemoteCatalog(json);
-                if (parsed.length > 0 && prefs.edit().putString(CATALOG_JSON_KEY, json).commit()) cachedModels = parsed;
-            } catch (Exception ignored) {
-                // Keep the last-known-good catalog, or the hardcoded defaults on first launch.
+            refreshRemoteCatalogLocked(prefs, now);
+        }
+    }
+
+    private String refreshRemoteCatalogNow() {
+        SharedPreferences prefs = preferences();
+        synchronized (CATALOG_LOCK) {
+            return refreshRemoteCatalogLocked(prefs, System.currentTimeMillis());
+        }
+    }
+
+    private String refreshRemoteCatalogLocked(SharedPreferences prefs, long now) {
+        if (!prefs.edit().putLong(CATALOG_REFRESH_KEY, now).commit()) {
+            return "Could not record the model catalog refresh time.";
+        }
+        try {
+            String json = fetchRemoteCatalog();
+            Model[] parsed = parseRemoteCatalog(json);
+            if (parsed.length == 0) throw new Exception("The remote model catalog is empty.");
+            if (!prefs.edit().putString(CATALOG_JSON_KEY, json).commit()) {
+                throw new Exception("Could not save the refreshed model catalog.");
             }
+            cachedModels = parsed;
+            return "";
+        } catch (Exception error) {
+            return error.getMessage() == null ? "Catalog refresh failed." : error.getMessage();
         }
     }
 
@@ -639,10 +679,10 @@ public final class LiteRtLmBridgePlugin extends Plugin {
         IO.execute(() -> {
             try {
                 File file = requireVerifiedModel(model);
-                preferences().edit().remove(ACTIVE_KEY).apply();
-                notifyListeners("localModelProgress", new JSObject().put("modelId", model.id).put("status", "Loading model into memory…"));
                 RuntimeContextInfo runtimeContext = readRuntimeContextInfo(file);
                 int contextTokens = configuredContextTokens(model, runtimeContext, call.getInt("maxContextTokens", 0));
+                preferences().edit().remove(ACTIVE_KEY).apply();
+                notifyListeners("localModelProgress", new JSObject().put("modelId", model.id).put("status", "Loading model into memory…"));
                 LiteRtEngineFacade.warmModel(file.getAbsolutePath(), model.supportsImageInput(), model.supportsAudioInput(), model.supportsToolCalling(), contextTokens,
                     runtimeContext.dynamic,
                     new File(getContext().getCacheDir(), "litertlm-cache").getAbsolutePath(), true,

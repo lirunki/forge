@@ -1569,6 +1569,7 @@ termux-reload-settings</div>
               <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;"><h2 style="font-size:1.08rem;margin:0;">Offline model catalog</h2><button id="btnLiteRtCatalogClose" class="btn secondary small" type="button">Close</button></div>
               <p id="litertlmDeviceInfo" class="field-hint" style="margin:0.4rem 0;font-size:0.82rem;"></p>
               <div style="display:flex;gap:0.45rem;align-items:center;flex-wrap:wrap;margin:0.65rem 0;">
+                <button id="btnLiteRtCatalogRefresh" class="btn secondary small" type="button">Refresh list</button>
                 <span id="litertlmFolderStatus" class="field-hint" hidden></span>
               </div>
               <label style="display:flex;gap:0.5rem;align-items:center;margin:0.5rem 0;"><input id="litertlmCpuFallback" type="checkbox" checked> Allow CPU fallback if GPU acceleration cannot initialize</label>
@@ -1677,6 +1678,7 @@ termux-reload-settings</div>
               <label for="promptProfile" data-i18n="ai.promptProfile">Prompt profile</label>
               <select id="promptProfile">
                 <option value="tiny" data-i18n="ai.promptTiny">Tiny model</option>
+                <option value="offline" data-i18n="ai.promptOffline">Offline model</option>
                 <option value="normal" selected data-i18n="ai.promptNormal">Normal model</option>
                 <option value="advanced" data-i18n="ai.promptAdvanced">Advanced model</option>
               </select>
@@ -1978,6 +1980,7 @@ termux-reload-settings</div>
  "ai.promptNormal": "Normal model",
  "ai.promptProfile": "Prompt profile",
  "ai.promptTiny": "Tiny model",
+ "ai.promptOffline": "Offline model",
  "ai.provider": "Provider",
  "ai.providerKeys": "Provider & keys",
  "ai.quickKeyHint": "Gemini keys may not start with AIza — paste the full key. Free: Gemini, Groq, OpenRouter. Cheaper Inference (ir_live_…) is wallet/paid and auto-detected. xAI API is usually paid.",
@@ -7157,6 +7160,7 @@ termux-reload-settings</div>
       litertlmDeviceInfo: document.getElementById('litertlmDeviceInfo'),
       litertlmModelList: document.getElementById('litertlmModelList'),
       litertlmCatalogStatus: document.getElementById('litertlmCatalogStatus'),
+      btnLiteRtCatalogRefresh: document.getElementById('btnLiteRtCatalogRefresh'),
       litertlmFolderStatus: document.getElementById('litertlmFolderStatus'),
       litertlmCpuFallback: document.getElementById('litertlmCpuFallback'),
       btnLiteRtCatalog: document.getElementById('btnLiteRtCatalog'),
@@ -7370,13 +7374,14 @@ termux-reload-settings</div>
         localStorage.setItem(LS.reasoningPrefs, JSON.stringify(all));
       } catch (_) {}
     }
-    let PROMPT_PROFILE_CONFIG = { version: 1, profiles: { tiny: { label: 'Tiny model' }, normal: { label: 'Normal model' }, advanced: { label: 'Advanced model' } }, recommendations: [] };
+    let PROMPT_PROFILE_CONFIG = { version: 1, profiles: { tiny: { label: 'Tiny model' }, offline: { label: 'Offline model' }, normal: { label: 'Normal model' }, advanced: { label: 'Advanced model' } }, recommendations: [] };
     const PROMPT_PROFILE_REMOTE_URL = 'https://raw.githubusercontent.com/lirunki/forge/main/www/prompt-profiles.json';
     function validPromptProfileConfig(x) {
       try {
         if (!x || typeof x !== 'object' || !x.profiles) return null;
         const out = { version: Number(x.version) || 1, profiles: {}, recommendations: [] };
         for (const id of ['tiny','normal','advanced']) { if (!x.profiles[id]) return null; out.profiles[id] = { label: String(x.profiles[id].label || id).slice(0, 80) }; }
+        out.profiles.offline = { label: 'Offline model' };
         for (const r of (Array.isArray(x.recommendations) ? x.recommendations : [])) {
           if (!['tiny','normal','advanced'].includes(r?.profile) || !Array.isArray(r.patterns)) continue;
           const patterns = r.patterns.filter(p => typeof p === 'string' && p.length < 300).slice(0, 20);
@@ -8166,6 +8171,25 @@ termux-reload-settings</div>
       if (el.litertlmCatalogModal) el.litertlmCatalogModal.dataset.closeOnSelect = autoCloseOnSelect ? '1' : '0';
       refreshLiteRtCatalog().catch(error => setLiteRtStatus(error?.message || error, true));
     }
+    async function forceRefreshLiteRtCatalog() {
+      const button = el.btnLiteRtCatalogRefresh;
+      if (!button) return;
+      button.disabled = true;
+      const originalText = button.textContent;
+      button.textContent = 'Refreshing…';
+      setLiteRtStatus('Checking Forge’s remote model catalog…');
+      try {
+        const result = await LiteRtLmBridge.refreshCatalog();
+        await refreshLiteRtCatalog();
+        if (result?.catalogRefreshError) setLiteRtStatus(`Refresh failed; showing the last saved model list. ${result.catalogRefreshError}`, true);
+        else setLiteRtStatus('Model list refreshed from Forge.');
+      } catch (error) {
+        setLiteRtStatus(`Could not refresh the model list. ${error?.message || error}`, true);
+      } finally {
+        button.disabled = false;
+        button.textContent = originalText;
+      }
+    }
     function closeLiteRtCatalog() { el.litertlmCatalogModal?.classList.add('hidden'); }
     for (const [input, key] of [[el.litertlmContextOverride, LS.liteRtContextTokens], [el.litertlmOutputOverride, LS.liteRtOutputTokens]]) {
       if (!input) continue;
@@ -8207,7 +8231,8 @@ termux-reload-settings</div>
         addBadge('Image', !!model.imageInputSupported, '#315f9c');
         addBadge('Audio', !!model.audioInputSupported, '#74499a');
         const details = document.createElement('p'); details.className = 'field-hint'; details.style.cssText = 'font-size:0.75rem;line-height:1.35;margin:0.38rem 0 0;';
-        const contextLabel = Number(model.contextTokens) > 0 ? `Max context: ${Number(model.contextTokens).toLocaleString()} tokens` : 'Max context: not published';
+        const publishedContext = Number(model.runtimeMaxContextTokens) > 0 ? Number(model.runtimeMaxContextTokens) : Number(model.contextTokens);
+        const contextLabel = publishedContext > 0 ? `Max context: ${publishedContext.toLocaleString()} tokens${model.contextSource === 'litertlm-model-info' ? ' (bundle)' : ''}` : 'Max context: not published';
         details.textContent = `${formatModelBytes(model.bytes)} · ${contextLabel} · ${model.license}${model.installed ? ' · Downloaded' : ''}${model.active ? ' · Active' : ''}`;
         const actions = document.createElement('div'); actions.style.cssText = 'display:flex;gap:0.4rem;flex-wrap:wrap;margin-top:0.5rem;';
         if (!model.installed) {
@@ -8239,7 +8264,7 @@ termux-reload-settings</div>
           choose.addEventListener('click', async () => {
             choose.disabled = true; choose.textContent = 'Loading…'; setLiteRtStatus('Verifying and loading model into memory. This may take a while the first time…');
             try {
-              const loaded = await LiteRtLmBridge.selectModel({ modelId: model.id, maxContextTokens: parseInt(el.litertlmContextOverride?.value || localStorage.getItem(LS.liteRtContextTokens) || '', 10) || 0 });
+              const loaded = await LiteRtLmBridge.selectModel({ modelId: model.id, maxContextTokens: liteRtContextOverrideRequest(model) });
               el.litertlmSelectedModel.textContent = model.name;
               if (currentProviderId() !== 'litertlm') switchProvider('litertlm', { fromUser: true });
               await refreshLiteRtCatalog();
@@ -19035,9 +19060,37 @@ Rules: inline all CSS and JavaScript; no external libraries or URLs; use plain J
       }
       return tinyLoopMdCache;
     };
+    const OFFLINE_SKILL_PROMPT = `Forge mini-app skill: build the smallest complete app satisfying the request. Return Forge's exact JSON contract: title, summary, message, html (one complete HTML document); no fences or prose. Inline CSS and plain JS, semantic mobile-first markup, viewport, labeled touch controls, visible results/errors/empty state. No external resources, libraries, modules, network, build tools, invented APIs, or fake data. For reforge preserve purpose, identity, working features and state; make only requested changes. Prefer ForgeHost.state/storage over localStorage; these APIs may be unavailable in isolated previews, so guard failures and keep the core flow usable. Use only documented ForgeHost APIs; await/catch and get permission before sensitive calls. Keep one source of truth, simple functions and explicit event handlers. All visible controls must work. Validate input; show in-page errors. Never put user text into innerHTML; create elements and set textContent. Destructive actions need a user confirmation. Check IDs/functions/events, all requested flows, syntax, closing HTML and JSON escapes before return. Simplify CSS before features; never report incomplete behavior as complete.`;
+    const OFFLINE_MODEL_PROMPTS = {
+      'qwen25-15b-q8': `You are Forge, an expert product engineer. Build the user's complete mini-app. Apply the Forge mini-app skill below. Work in one response: use a short private plan, implement only the core requested flow, then check it.
+
+OUTPUT (strict): Return only one valid JSON object with exactly four keys: title, summary, message, html. html must be the entire document, from <!DOCTYPE html> through </html>, with inline CSS and JavaScript. No markdown fences, preamble, scratch work, or trailing explanation. Escape html correctly as a JSON string. Never return a fragment.
+
+BUILD: Make a usable, mobile-first app with labeled controls and visible results. Keep code small and straightforward. Wire every control to working behavior. Use a single source of truth and render after changes. Do not add sample records or optional features. Validate inputs and show errors in the page. Use textContent for user-provided text, never HTML insertion. Use only documented ForgeHost APIs when needed; permissions/side effects require correct host policy and user action. For edits, preserve current app behavior and identity; change only requested behavior. Before responding check complete tags, IDs, function names, event wiring, logic paths, and JSON escaping. If tight on tokens, simplify styling—not requested app behavior.
+
+Forge mini-app skill:\n` + OFFLINE_SKILL_PROMPT,
+      'gemma4-e2b-litert': `Role: Forge mini-app builder. Apply the Forge mini-app skill below. Build only the requested core behavior in one response.
+
+REPLY FORMAT IS MANDATORY. Output exactly one JSON object and nothing else:
+{"title":"short name","summary":"one sentence","message":"short reply","html":"<!DOCTYPE html>..."}
+The html value MUST be a complete standalone document. Begin it with <!DOCTYPE html> and finish it with </html>. Include <html>, <head>, viewport metadata, <body>, inline <style>, and inline plain <script>. Escape the complete HTML into valid JSON. Do not stop after head or output incomplete code. No markdown, explanations, plans, or extra keys.
+
+BUILD: few features, simple code, real controls, visible output/errors. No placeholders, sample content, external dependencies, libraries, URLs, network, or invented APIs. Use labeled mobile-first controls and concise CSS. Keep one state object/array; implement named functions and event listeners; update state then render. Validate inputs. Use textContent for user data. Only documented ForgeHost APIs when needed, with await/catch and permission checks. For refactoring preserve identity, working features and state; only make requested edits. Silently verify exact JSON keys, full closing HTML, every requested control, IDs, handlers and logic before output. If space is limited, remove CSS polish first and keep every requested core action.
+
+Forge mini-app skill:\n` + OFFLINE_SKILL_PROMPT,
+    };
+    function offlineModelProfileId(modelId) {
+      const id = String(modelId || '').toLowerCase();
+      return id === 'gemma4-e2b-litert' || id.includes('gemma-4-e2b') ? 'gemma4-e2b-litert' : 'qwen25-15b-q8';
+    }
+    function offlineModelSystemPrompt(modelId) {
+      return OFFLINE_MODEL_PROMPTS[offlineModelProfileId(modelId)];
+    }
+    const OFFLINE_MODEL_PROMPT = OFFLINE_MODEL_PROMPTS['qwen25-15b-q8'];
     const ADVANCED_MODEL_PROMPT = '\n\nBUILD PROFILE: This is an advanced model. You may use the full Forge workspace protocol and advanced builder capabilities when useful. Prefer a complete result over unnecessary tool calls.';
     function systemPromptForProfile(profile) {
       if (profile === 'tiny') return TINY_MODEL_PROMPT + '\nNever repeat the same code or sentence. If you cannot finish, stop and return the shortest complete app instead.';
+      if (profile === 'offline') return offlineModelSystemPrompt(el.model?.value);
       if (profile === 'advanced') return SYSTEM_PROMPT + ADVANCED_MODEL_PROMPT;
       return SYSTEM_PROMPT;
     }
@@ -20901,11 +20954,21 @@ Rules: inline all CSS and JavaScript; no external libraries or URLs; use plain J
       return liteRtEstimateTokens(request.systemPrompt) + historyTokens + promptTokens + toolTokens + 96;
     }
 
+    function liteRtMaxContextTokens(model) {
+      const runtimeMax = Number(model?.runtimeMaxContextTokens);
+      const published = Number(model?.contextTokens);
+      return runtimeMax > 0 ? runtimeMax : (published > 0 ? published : 2048);
+    }
+
     function liteRtEffectiveContext(model) {
-      const published = Number(model?.runtimeMaxContextTokens) > 0 ? Number(model.runtimeMaxContextTokens) : Number(model?.contextTokens);
+      const maxContext = liteRtMaxContextTokens(model);
       const override = parseInt(el.litertlmContextOverride?.value || localStorage.getItem(LS.liteRtContextTokens) || '', 10);
-      return Number.isFinite(override) && override >= 128 && (!published || override <= published)
-        ? override : (published > 0 ? published : 2048);
+      return Number.isFinite(override) && override >= 128 ? Math.min(override, maxContext) : maxContext;
+    }
+
+    function liteRtContextOverrideRequest(model) {
+      const override = parseInt(el.litertlmContextOverride?.value || localStorage.getItem(LS.liteRtContextTokens) || '', 10);
+      return Number.isFinite(override) && override >= 128 ? Math.min(override, liteRtMaxContextTokens(model)) : 0;
     }
 
     function liteRtOutputOverrideTokens(contextTokens) {
@@ -21021,7 +21084,7 @@ Rules: inline all CSS and JavaScript; no external libraries or URLs; use plain J
           // text-only models must still work even when the host supplies agent tools.
           tools: model.toolCallingSupported ? (tools || []) : [],
           streamId: requestId,
-          maxContextTokens: parseInt(el.litertlmContextOverride?.value || localStorage.getItem(LS.liteRtContextTokens) || '', 10) || 0,
+          maxContextTokens: liteRtContextOverrideRequest(model),
           maxOutputTokens: liteRtMaxOutputTokens(liteRtEffectiveContext(model)),
           allowCpuFallback: el.litertlmCpuFallback?.checked !== false && localStorage.getItem('forge_litert_cpu_fallback_v1') !== '0',
         });
@@ -22583,14 +22646,15 @@ Return complete html, not a diff.`;
       }
 
       const userText = buildReforgeUserPrompt(app, { wantCar, tools: toolSettings });
+      // Keep local reforging on a compact single-response path until model tool
+      // calling and workspace behavior have been validated on the target device.
       const offlineWorkspaceMode = false;
-      if (isAgenticLoopEnabled() || isCodeModeEnabled()) {
+      if (!offlineReforge && (isAgenticLoopEnabled() || isCodeModeEnabled())) {
         system += '\n\nBUILD OPTION (agentic reforge): If the existing app is large, call read_loop_md and use the workspace tools. The workspace is seeded with the existing index.html. Preserve behavior, then call finish.';
         if (isCodeModeEnabled()) system += '\nCODE MODE: run_program is available as a workspace tool — it runs a JS script that orchestrates many workspace tools in one turn (loops, parallel calls, branching on a tool result) via forge.tools.run(name, args) + forge.finish(result); the return value is fed back to you. Use it ONLY to orchestrate tool calls you would otherwise repeat: static files you can write now (index.html, CSS, JS modules, already-computed data) go through fs_write directly, never wrapped in run_program, and a single tool call is a direct tool call. See CODEMODE.md (loaded after read_loop_md) for the one rule and a worked 10-image example.';
         if (isBuilderResearchEnabled()) system += '\n\nRESEARCH OPTION: After read_loop_md, web_search and web_fetch are available for focused public-web research. Use them sparingly to inform the app; do not expose secrets or make unrelated requests.';
  if (isBuilderAskEnabled()) system += '\n\nUSER QUESTION OPTION: After read_loop_md, ask is available. Use it only for meaningful choices. Offer 2–8 concise options and put your preferred choice first. To let the user type any custom answer, include an option whose entire label is exactly Other. Do NOT use labels such as Other - explanation, Other (explanation), or Other: explanation; any suffix prevents the free-text box from opening.';
       }
-      const offlineReforge = backendForRuntime(getAiRuntime()) === 'litertlm';
       if (offlineReforge) {
         const offlineProfilePrompt = promptProfile === 'offline' ? offlineModelSystemPrompt(offlineProfileId) : systemPromptForProfile(promptProfile);
         system = offlineProfilePrompt + '\n\nREFORGE: Preserve the app purpose, screens, behavior, controls, storage keys, and identity. Change only requested behavior and necessary host compatibility. Return the complete updated document in the strict JSON format.';
@@ -24527,6 +24591,7 @@ confirmSideEffects=${s.confirmSideEffects}: if true, confirm() before risk confi
       if (localOffline && isPlayFlavor()) {
         throw new Error('Offline model app building and reforging are temporarily disabled in the Google Play version. Choose a cloud provider to build apps.');
       }
+      // Keep offline output single-shot while allowing users to choose its prompt profile.
       const offlineBuilderMode = false;
       const offlineProfileId = localOffline ? offlineModelProfileId((await LiteRtLmBridge.getCatalog())?.activeModelId) : '';
       const promptProfile = getEffectiveForgePromptProfile(activeProviderId, el.model?.value);
@@ -24535,6 +24600,7 @@ confirmSideEffects=${s.confirmSideEffects}: if true, confirm() before risk confi
         system += '\n\nTINY SINGLE-SHOT PROMPT:\n' + await getTinyPromptMd();
         if (offlineBuilderMode || isAgenticLoopEnabled()) system += '\n\nTINY LOOP OPTION: Call read_tiny_loop for workspace builds. Forge will provide TINY_LOOP.md and only fs_read, fs_write, and finish; use the workspace and finish with the complete app.';
       }
+      if (localOffline) system += '\n\nOFFLINE BUILD CONSTRAINTS: Keep implementation compact enough to fit the selected output-token setting and available context. For an ordinary request, build one working mini-app; for an edit, preserve the existing app and modify only requested behavior. Do not choose the multi-step workspace workflow.';
       genLog('info', 'prompt profile · ' + promptProfile);
 
       // Car-compatible mode (for AAForge / Android Auto)
@@ -24559,7 +24625,7 @@ confirmSideEffects=${s.confirmSideEffects}: if true, confirm() before risk confi
         }
       }
       // Agentic builder pointer (per-provider flag): one short paragraph, one tool.
-      if (isAgenticLoopEnabled() || isCodeModeEnabled()) {
+      if (!localOffline && (isAgenticLoopEnabled() || isCodeModeEnabled())) {
         if (promptProfile !== 'tiny') {
           system += '\n\nBUILD OPTION (agentic): Call read_loop_md when the app is too large or complex to deliver in one JSON payload. For a straightforward build, return the required JSON directly.';
           if (isBuilderAskEnabled()) system += ' If the user asks to brainstorm, compare ideas, defer building, or make a meaningful choice, enter workspace mode, use ask, then continue building after the answer.';
@@ -24615,13 +24681,13 @@ confirmSideEffects=${s.confirmSideEffects}: if true, confirm() before risk confi
       // the loop — run_program is a workspace tool). Round 1 offers read_loop_md;
       // if the model never calls it, round-1 content flows into the classic path.
       let raw = null;
-      if ((offlineBuilderMode || (!localOffline && (promptProfile === 'tiny' ? isAgenticLoopEnabled() : (isAgenticLoopEnabled() || isCodeModeEnabled())))) && raw == null) {
+      if (!localOffline && (promptProfile === 'tiny' ? isAgenticLoopEnabled() : (isAgenticLoopEnabled() || isCodeModeEnabled())) && raw == null) {
         const built = await runBuilderLoop({
           msgs, signal: abortController.signal, wantCar, status,
           workspaceSeed: currentApp?.html || null,
           researchEnabled: promptProfile === 'tiny' ? false : isBuilderResearchEnabled(),
           askEnabled: promptProfile === 'tiny' ? false : isBuilderAskEnabled(),
-          tinyLoop: localOffline || promptProfile === 'tiny',
+          tinyLoop: promptProfile === 'tiny',
         });
         if (built && built.messageOnly) return { messageOnly: built.messageOnly };
         if (built && built.app) {
@@ -26177,13 +26243,87 @@ confirmSideEffects=${s.confirmSideEffects}: if true, confirm() before risk confi
           try{root.appendChild(overlay);if(approve.focus)approve.focus();}catch(_){finish(false);}
         });
       }
+      async function serverUploadRequest(path, options) {
+        var response;
+        try { response = await fetch(serverApiUrl(path), Object.assign({credentials:'same-origin',cache:'no-store'}, options || {})); }
+        catch (error) { throw new Error('Upload connection interrupted. The upload can be resumed; details: ' + String(error && error.message || error)); }
+        var payload = await response.json().catch(function(){ return {}; });
+        if (!response.ok) {
+          var error = new Error(payload.detail || payload.errmsg || ('Upload request returned HTTP ' + response.status));
+          error.status = response.status; error.payload = payload; throw error;
+        }
+        return payload;
+      }
+      async function serverResumableUpload(destination, body, opts) {
+        if (typeof crypto === 'undefined' || !crypto.subtle) throw new Error('Secure SHA-256 upload verification is unavailable in this browser.');
+        var chunkSize = 4 * 1024 * 1024, chunkDigests = [], shaHex = function(digest){return Array.from(new Uint8Array(digest)).map(function(b){return b.toString(16).padStart(2,'0');}).join('');};
+        if (body.size > 512 * 1024 * 1024) throw new Error('File exceeds the 512 MiB backend-agent upload limit.');
+        for (var hashOffset = 0; hashOffset < body.size; hashOffset += chunkSize) {
+          var hashChunk = body.slice(hashOffset, Math.min(body.size, hashOffset + chunkSize));
+          chunkDigests.push(await crypto.subtle.digest('SHA-256', await hashChunk.arrayBuffer()));
+        }
+        var chunkHex = chunkDigests.map(shaHex);
+        var digestMaterial = new Uint8Array(chunkDigests.length * 32);
+        chunkDigests.forEach(function(digest, index){digestMaterial.set(new Uint8Array(digest),index*32);});
+        var fullDigest = shaHex(await crypto.subtle.digest('SHA-256', digestMaterial));
+        if (body.size === 0) fullDigest = shaHex(await crypto.subtle.digest('SHA-256', new Uint8Array(0)));
+        await confirmBackendAgentAction('Upload ' + body.size + ' bytes to the private Linux agent?\\n\\n' + destination + (opts.overwrite === true ? '\\n\\nThis may overwrite an existing file.' : '') + '\\n\\nThe upload is sent in resumable, SHA-256 verified chunks.');
+        var storageKey = 'forge-agent-upload-v1:' + fullDigest + ':' + destination;
+        var uploadId = '';
+        try { uploadId = localStorage.getItem(storageKey) || ''; } catch (_) {}
+        if (!/^[a-f0-9]{32}$/.test(uploadId)) uploadId = '';
+        if (uploadId) {
+          try {
+            var prior = await serverUploadRequest('agent/uploads/' + uploadId);
+            if (prior.completed && prior.result && prior.result.path === destination && Number(prior.result.bytes) === body.size) {
+              try { localStorage.removeItem(storageKey); } catch (_) {}
+              prior.result.bridge = 'backend-agent'; return prior.result;
+            }
+          } catch (error) { if (error.status !== 404) throw error; uploadId = ''; }
+        }
+        if (!uploadId) {
+          var started = await serverUploadRequest('agent/uploads', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({destination:destination,size:body.size,manifestSha256:fullDigest,chunks:chunkHex,chunkSize:chunkSize,overwrite:opts.overwrite === true,mkdirs:opts.mkdirs !== false})});
+          uploadId = String(started.uploadId || '');
+          if (!/^[a-f0-9]{32}$/.test(uploadId)) throw new Error('Backend agent returned an invalid resumable upload ID.');
+          try { localStorage.setItem(storageKey, uploadId); } catch (_) {}
+        }
+        var state = await serverUploadRequest('agent/uploads/' + uploadId);
+        var offset = Number(state.offset) || 0, acceptedChunks = Math.floor(offset / chunkSize), reportProgress = function(){if(typeof opts.onProgress==='function')try{opts.onProgress({loaded:offset,total:body.size,percent:body.size?Math.floor(offset*100/body.size):100,resumable:true});}catch(_){}};
+        if (Number(state.size) !== body.size || offset < 0 || offset > body.size || offset !== body.size && offset % chunkSize) throw new Error('Resumable upload state does not match this file.');
+        if (acceptedChunks && chunkHex.slice(0,acceptedChunks).some(function(value,index){return value!==state.chunks[index];})) throw new Error('Saved resumable-upload checkpoint does not match this file.');
+        reportProgress();
+        while (offset < body.size) {
+          var end = Math.min(body.size, offset + chunkSize), chunk = body.slice(offset, end);
+          var chunkDigest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', await chunk.arrayBuffer()))).map(function(b){return b.toString(16).padStart(2,'0');}).join('');
+          var attempts = 0, accepted = false;
+          while (attempts++ < 4 && !accepted) {
+            try {
+              var result = await serverUploadRequest('agent/uploads/' + uploadId, {method:'PUT',headers:{'Content-Type':'application/octet-stream','X-Forge-Upload-Offset':String(offset),'X-Forge-Chunk-Sha256':chunkDigest},body:chunk});
+              offset = Number(result.offset);
+              accepted = offset === end;
+              if (!accepted) throw new Error('The agent acknowledged an unexpected upload offset.');
+              reportProgress();
+            } catch (error) {
+              var status = await serverUploadRequest('agent/uploads/' + uploadId);
+              var remoteOffset = Number(status.offset);
+              if (remoteOffset === end) { offset = remoteOffset; accepted = true; reportProgress(); }
+              else if (remoteOffset === offset) { if (attempts >= 4) throw error; }
+              else throw new Error('Upload offset conflict; expected ' + offset + ' or ' + end + ', agent reports ' + remoteOffset + '.');
+            }
+          }
+        }
+        var completed = await serverUploadRequest('agent/uploads/' + uploadId + '/complete', {method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+        try { localStorage.removeItem(storageKey); } catch (_) {}
+        completed.bridge = 'backend-agent';
+        return completed;
+      }
       var serverTermux = {
         isAvailable: async function(){if(!serverMode)return {available:false,installed:false,note:'The backend agent is available only in a ForgeChat-hosted export.'};try{var status=await serverRequest('agent/status');return {available:true,installed:true,agentRunning:true,bridge:'backend-agent',agent:status,note:'Private Linux backend agent is online.'};}catch(error){return {available:false,installed:true,agentRunning:false,bridge:'backend-agent',note:String(error&&error.message||error)};}},
         status: async function(){return serverRequest('agent/status');},
         exec: async function(opts){if(!serverMode)return unsupported('termux.exec (backend agent is ForgeChat-only)');var job=typeof opts==='string'?{script:opts}:Object.assign({},opts||{}),preview=String(job.script||job.cmdPath||'command').slice(0,180);delete job.files;delete job.confirm;await confirmBackendAgentAction('Run this command in the private Linux backend agent?\\n\\n'+preview);var result=await serverRequest('agent/exec',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(job)});result.bridge='backend-agent';return result;},
         run: async function(opts){if(!serverMode)return unsupported('termux.run (backend agent is ForgeChat-only)');var job=typeof opts==='string'?{script:opts}:Object.assign({},opts||{}),preview=String(job.script||job.cmdPath||'command').slice(0,180);delete job.files;delete job.confirm;await confirmBackendAgentAction('Start this command in the private Linux backend agent?\\n\\n'+preview);job.background=true;job.wait=false;var result=await serverRequest('agent/exec',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(job)});result.bridge='backend-agent';return result;},
         readFile: async function(opts){if(!serverMode)return unsupported('termux.readFile (backend agent is ForgeChat-only)');opts=typeof opts==='string'?{path:opts}:(opts||{});if(!opts.path)throw new Error('path required');var maxBytes=Math.max(1,Math.min(64*1024*1024,Number(opts.maxBytes)||28672000)),mime=String(opts.mime||'application/octet-stream'),query='path='+encodeURIComponent(String(opts.path))+'&maxBytes='+maxBytes+'&mime='+encodeURIComponent(mime),response=await serverFileResponse('agent/files?'+query),blob=await response.blob();if(blob.size>maxBytes)throw new Error('file too large to read ('+blob.size+' > '+maxBytes+')');var bytes=new Uint8Array(await blob.arrayBuffer()),base64=agentFileBase64(bytes);return {ok:true,bridge:'backend-agent',path:String(opts.path),size:bytes.length,mime:mime,base64:base64,dataUrl:'data:'+mime+';base64,'+base64};},
-        writeFile: async function(opts){if(!serverMode)return unsupported('termux.writeFile (backend agent is ForgeChat-only)');opts=opts||{};var destination=String(opts.destination||opts.path||'');if(!destination)throw new Error('destination required');var body=opts.blob||opts.file||opts.content;if(body==null)throw new Error('content, blob, or file required');if(typeof body==='string'&&opts.encoding==='base64'){var raw=atob(body),bytes=new Uint8Array(raw.length);for(var i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i);body=new Blob([bytes],{type:opts.mime||'application/octet-stream'});}else if(typeof body==='string')body=new Blob([body],{type:opts.mime||'text/plain;charset=utf-8'});if(typeof Blob==='undefined'||!(body instanceof Blob))throw new Error('content must be text, base64, Blob, or File');await confirmBackendAgentAction('Upload '+body.size+' bytes to the private Linux agent?\\n\\n'+destination+(opts.overwrite===true?'\\n\\nThis may overwrite an existing file.':''));var query='agent/files?destination='+encodeURIComponent(destination),response=await serverFileResponse(query,{method:'PUT',headers:{'Content-Type':opts.mime||body.type||'application/octet-stream','X-Forge-Mkdirs':String(opts.mkdirs!==false),'X-Forge-Overwrite':String(opts.overwrite===true)},body:body}),result=await response.json();result.bridge='backend-agent';return result;},
+        writeFile: async function(opts){if(!serverMode)return unsupported('termux.writeFile (backend agent is ForgeChat-only)');opts=opts||{};var destination=String(opts.destination||opts.path||'');if(!destination)throw new Error('destination required');var body=opts.blob||opts.file||opts.content;if(body==null)throw new Error('content, blob, or file required');if(typeof body==='string'&&opts.encoding==='base64'){var raw=atob(body),bytes=new Uint8Array(raw.length);for(var i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i);body=new Blob([bytes],{type:opts.mime||'application/octet-stream'});}else if(typeof body==='string')body=new Blob([body],{type:opts.mime||'text/plain;charset=utf-8'});if(typeof Blob==='undefined'||!(body instanceof Blob))throw new Error('content must be text, base64, Blob, or File');if(body.size>512*1024*1024)throw new Error('File exceeds the 512 MiB backend-agent upload limit.');return serverResumableUpload(destination,body,opts);},
         streamFile: async function(opts){opts=opts||{};if(!opts.file&&!opts.blob)throw new Error('Browser streamFile requires a File or Blob in file/blob; native content URIs are unavailable.');return serverTermux.writeFile(opts);},
         installAgent: async function(){return {ok:false,setupRequired:true,note:'The Docker agent is provisioned by the ForgeChat server administrator; browser exports cannot install or update it.'};},
         open: function(){return unsupported('termux.open (no Android terminal in a browser)');},
@@ -26783,8 +26923,11 @@ confirmSideEffects=${s.confirmSideEffects}: if true, confirm() before risk confi
         host[name] = new Proxy({}, { get:function(_,method){ return function(){return unsupported(name+'.'+String(method));}; } });
       });
       if(serverMode){host.termux=serverTermux;host.tts=serverTts;}
-      window.ForgeHost = window.ForgeHost || host;
-      window.forge = window.forge || window.ForgeHost;
+      // A ForgeChat export runs in an ordinary browser context even when its
+      // HTML is opened inside Forge's WebView. Its scoped browser/server bridge
+      // must take precedence over native bridges (especially native Termux).
+      window.ForgeHost = serverMode ? host : (window.ForgeHost || host);
+      window.forge = serverMode ? host : (window.forge || window.ForgeHost);
       if (config.keysEmbedded) {
         function showKeyNotice(){
           if (!document.body || document.getElementById('forge-standalone-key-notice')) return;
@@ -28433,6 +28576,7 @@ code{font-size:.78rem;background:#0a0a12;padding:.05rem .3rem;border-radius:6px}
     });
     el.btnTestAi?.addEventListener('click', testConnection);
     el.btnLiteRtCatalog?.addEventListener('click', () => openLiteRtCatalog(false));
+    el.btnLiteRtCatalogRefresh?.addEventListener('click', forceRefreshLiteRtCatalog);
     el.btnLiteRtCatalogClose?.addEventListener('click', closeLiteRtCatalog);
     el.litertlmCatalogModal?.addEventListener('click', (event) => { if (event.target === el.litertlmCatalogModal) closeLiteRtCatalog(); });
 
