@@ -101,6 +101,18 @@ public final class LiteRtLmBridgePlugin extends Plugin {
             "Text chat · CPU/GPU · function-call metadata present (device behavior untested)"
         ),
         new Model(
+            "qwen25-15b-q8-20480",
+            "Qwen2.5 1.5B · Q8 · 20K context",
+            "lirunki/Qwen2.5-1.5B-Q8-LiteRT-20K",
+            "c66a1bb173ef4bb60e84c6ff7f2d6793e2360a1d",
+            "Qwen2.5-1.5B-Instruct_q8_ekv20480.litertlm",
+            1623261184L,
+            "1a03d1120d43b5adbf1c42720f2846b1b029c302399f1c0b555dad85bf618a79",
+            "Apache-2.0",
+            "Text chat · Q8 · 20,480-token fixed cache · function-calling metadata present · CPU runtime smoke-tested at 6,008 tokens; device memory behavior untested",
+            true, false, false, 20480
+        ),
+        new Model(
             "qwen3-17b-int4",
             "Qwen3 1.7B · INT4 dynamic",
             "litert-community/Qwen3-1.7B",

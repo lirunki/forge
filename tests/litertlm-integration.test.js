@@ -9,6 +9,7 @@ const native = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/fo
 const engine = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/forge/live/LiteRtEngineFacade.kt'), 'utf8');
 const gradle = fs.readFileSync(path.join(root, 'android/app/build.gradle'), 'utf8');
 const modelCatalog = JSON.parse(fs.readFileSync(path.join(root, 'www/litertlm-models.json'), 'utf8'));
+const tinyPrompt = fs.readFileSync(path.join(root, 'www/TINY_PROMPT.md'), 'utf8');
 
 test('LiteRT-LM is a native-only provider and keeps cloud providers intact', () => {
   assert.match(html, /if \(Capacitor\.isNativePlatform\(\)\) map\.litertlm/);
@@ -23,12 +24,20 @@ test('LiteRT-LM is a native-only provider and keeps cloud providers intact', () 
   assert.match(html, /offline audio currently accepts inline WAV attachments only/i);
   assert.match(html, /promptContent: contentParts \? JSON\.stringify\(contentParts\) : ''/);
   assert.match(html, /fitLiteRtRequestToContext\(request, tools, model\)/);
+  assert.match(html, /selected Offline model is not verified for tool calling/);
   assert.match(html, /liteRtEstimateTokens\(value\)/);
   assert.match(html, /Offline app forging is a fresh build request/);
   assert.match(html, /Math\.ceil\(liteRtTextBytes\(value\) \/ 1\.25\)/);
   assert.match(html, /offlineSingleShotSource/);
   assert.match(html, /const offlineBuilderMode = false/);
-  assert.match(html, /if \(!localOffline && \(promptProfile === 'tiny'/);
+  assert.match(html, /const offlineTinyToolsAvailable = localOffline && promptProfile === 'tiny' && isAgenticLoopEnabled\(\)/);
+  assert.match(html, /offlineCatalog\?\.models\?\.find\(item => item\.id === offlineCatalog\.activeModelId\)\?\.toolCallingSupported/);
+  assert.match(html, /if \(\(offlineTinyToolsAvailable \|\| \(!localOffline && \(promptProfile === 'tiny'/);
+  assert.match(html, /TINY WORKSPACE LOOP MODE: Forge is offering the Tiny workspace tools/);
+  assert.match(html, /TINY LOOP UNAVAILABLE: The selected local model is not verified for tool calling/);
+  assert.match(tinyPrompt, /In workspace-loop mode, follow the explicitly provided Tiny loop protocol and call `finish`/);
+  assert.doesNotMatch(tinyPrompt, /Do not use workspace tools/);
+  assert.doesNotMatch(html, /Build one simple standalone HTML app with inline CSS and JavaScript\. Do not use workspace tools\./);
   assert.match(html, /const offlineWorkspaceMode = false/);
   assert.match(html, /Avoid injecting source twice; the user turn carries it only for single-shot edits/);
   assert.match(html, /current HTML is seeded in the builder workspace/);
@@ -87,6 +96,10 @@ test('catalog artifacts are pinned, size checked, and SHA-256 verified', () => {
   assert.match(native, /LFM3-1\.7B_mixed_int4_ekv10240\.litertlm/);
   assert.match(native, /6aca27d269439d57d2eb1dc29b53d326d492c18a3df7c02cd80cb7dab8e5a626/);
   assert.match(native, /lfm3-1-7b-mixed-int4-10240/);
+  assert.match(native, /qwen25-15b-q8-20480/);
+  assert.match(native, /Qwen2\.5-1\.5B-Instruct_q8_ekv20480\.litertlm/);
+  assert.match(native, /1623261184L/);
+  assert.match(native, /1a03d1120d43b5adbf1c42720f2846b1b029c302399f1c0b555dad85bf618a79/);
   assert.match(native, /qwen35-08b-int8-20480/);
   assert.match(native, /Qwen3\.5-0\.8B_int8_ekv20480\.litertlm/);
   assert.match(native, /790626304L/);
@@ -99,6 +112,10 @@ test('catalog artifacts are pinned, size checked, and SHA-256 verified', () => {
   assert.match(native, /supportsImageInput\(\)/);
   assert.match(native, /supportsAudioInput\(\)/);
   assert.match(native, /supportsInstruct\(\)/);
+  const toolCallingMethod = native.match(/boolean supportsToolCalling\(\) \{ return ([^;]+); \}/)?.[1] || '';
+  assert.match(toolCallingMethod, /qwen25-15b-q8/);
+  assert.match(toolCallingMethod, /gemma4-e2b-litert/);
+  assert.doesNotMatch(toolCallingMethod, /lfm3-1-7b-mixed-int4-10240/);
   assert.match(native, /Qwen3-0\.6B-int4/);
   assert.match(native, /qwen3_0\.6b_q4_block32_ekv1280\.litertlm/);
   assert.match(native, /Mage-VL\.litertlm/);
@@ -157,6 +174,17 @@ test('offline model manifest is curated, pinned, and capability-labeled', () => 
   assert.equal(lfm3_10k.sha256, '6aca27d269439d57d2eb1dc29b53d326d492c18a3df7c02cd80cb7dab8e5a626');
   assert.match(lfm3_10k.capabilities, /10,240-token fixed cache/);
   assert.deepEqual([lfm3_10k.instruct, lfm3_10k.image, lfm3_10k.audio], [true, false, false]);
+  const qwen25_20k = modelCatalog.models.find(model => model.id === 'qwen25-15b-q8-20480');
+  assert.ok(qwen25_20k);
+  assert.equal(qwen25_20k.repo, 'lirunki/Qwen2.5-1.5B-Q8-LiteRT-20K');
+  assert.equal(qwen25_20k.revision, 'c66a1bb173ef4bb60e84c6ff7f2d6793e2360a1d');
+  assert.equal(qwen25_20k.file, 'Qwen2.5-1.5B-Instruct_q8_ekv20480.litertlm');
+  assert.equal(qwen25_20k.bytes, 1623261184);
+  assert.equal(qwen25_20k.contextTokens, 20480);
+  assert.equal(qwen25_20k.sha256, '1a03d1120d43b5adbf1c42720f2846b1b029c302399f1c0b555dad85bf618a79');
+  assert.match(qwen25_20k.capabilities, /20,480-token fixed cache/);
+  assert.match(qwen25_20k.capabilities, /function-calling metadata present/);
+  assert.deepEqual([qwen25_20k.instruct, qwen25_20k.image, qwen25_20k.audio], [true, false, false]);
   const qwen35_20k = modelCatalog.models.find(model => model.id === 'qwen35-08b-int8-20480');
   assert.ok(qwen35_20k);
   assert.equal(qwen35_20k.repo, 'lirunki/Qwen3.5-0.8B-LiteRT-20K');
