@@ -2,7 +2,7 @@
 
 > Canonical source: `forge/www/index.html` (the `SYSTEM_PROMPT` + `ForgeHost` bridge).
 > This file is a human-readable mirror — regenerate from the host when the bridge changes.
-> Version baseline: `2.7.119 / versionCode 269`.
+> Version baseline: `2.7.121 / versionCode 271`.
 
 `window.ForgeHost` (alias `window.forge`) is injected into every mini-app
 iframe by the host before `ready`. **All host APIs are async (Promises).
@@ -214,6 +214,25 @@ await ForgeHost.ai.transcribe({ base64: chunk.base64, encoding:'pcm_s16le', samp
 In ForgeChat-hosted standalone HTML, owners can configure an app-specific provider allow-list and default from ForgeChat's Providers page. `ForgeHost.ai.listProviders()` returns only the app's allowed server providers and initializes to that default; `setProvider()` can switch only within the app allow-list. Chat, image, TTS, and transcription endpoints enforce the same server-side restriction. Existing apps without a saved provider selection retain the prior all-configured-provider behavior.
 
 In ForgeChat-hosted standalone HTML, `ai.transcribe` posts audio to the authenticated same-origin ForgeChat endpoint and tries only operator-configured OpenAI-compatible STT providers (including Groq/xAI where configured); API keys remain on the server. The in-page approval prompt explains that audio is sent to the provider and may incur charges. Audio is limited to 12 MiB and Gemini/local Ollama are not used as STT providers. With `timestamps:true`, the result includes normalized `{text, start, end}` segments when the provider returns timestamps.
+
+### Native realtime voice (Android)
+```js
+const voice = ForgeHost.realtimeVoice;
+await voice.isAvailable() // { available, native, providers:['openai','xai'], transports }
+await voice.hasApiKey({ provider:'openai' }) // { configured }
+await voice.setApiKey({ provider:'openai'|'xai', apiKey }) // AES-GCM encrypted using Android Keystore; key remains on this device
+await ForgeHost.permissions.request('mic')
+ForgeHost.on('realtimeVoice.event', event => { /* typed status, transcript, tool_call, event, error */ })
+await voice.start({ provider:'openai'|'xai', voice?, model?, instructions?, tools?, route? })
+// OpenAI uses direct WebRTC audio tracks + data channel. xAI uses its documented realtime WebSocket and ForgeHost.mic PCM stream.
+await ForgeHost.mic.startStream({ sampleRate:24000, chunkMs:100, aec:true, noiseSuppressor:true }) // xAI input
+ForgeHost.on('mic.pcm', ({base64,sampleRate}) => voice.sendAudio({base64,sampleRate})) // xAI only; OpenAI WebRTC captures microphone natively
+await voice.sendText({ text })
+await voice.sendToolResult({ callId, result: JSON.stringify(result) })
+await ForgeHost.mic.stopStream(); await voice.stop()
+await voice.removeApiKey({ provider:'openai' })
+```
+Provider differences remain explicit: OpenAI realtime has documented WebRTC signaling; xAI's published realtime transport is WebSocket (its WebRTC example requires a separate relay). Android keys are encrypted at rest but remain device credentials. Do not use this API from hosted/browser apps or embed long-lived keys in HTML.
 
 ### Live translate session (Patches 3–4)
 ```js

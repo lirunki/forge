@@ -1842,6 +1842,7 @@ termux-reload-settings</div>
     const TtsBridge = registerPlugin('TtsBridge');
     const AudioRouteBridge = registerPlugin('AudioRouteBridge');
     const MicBridge = registerPlugin('MicBridge');
+    const RealtimeVoiceBridge = registerPlugin('RealtimeVoice');
     const CameraBridge = registerPlugin('CameraBridge');
     const FilesBridge = registerPlugin('FilesBridge');
     const TermuxBridge = registerPlugin('TermuxBridge');
@@ -12290,6 +12291,25 @@ function setLibrary(list) {
       setLanguage: (lang) => call('tts.setLanguage', { lang }),
       synthesizeToFile: (opts) => call('tts.synthesizeToFile', opts || {}),
     },
+    // Native provider-backed realtime voice session (Android only).
+    realtimeVoice: {
+      isAvailable: () => call('realtimeVoice.isAvailable'),
+      getStatus: () => call('realtimeVoice.getStatus'),
+      setOutputRoute: (opts) => call('realtimeVoice.setOutputRoute', opts || {}),
+      listOutputs: () => call('audio.listOutputs'),
+      setApiKey: (opts) => call('realtimeVoice.setApiKey', opts || {}),
+      hasApiKey: (opts) => call('realtimeVoice.hasApiKey', opts || {}),
+      useConfiguredKey: (opts) => call('realtimeVoice.useConfiguredKey', opts || {}),
+      listVoices: (opts) => call('realtimeVoice.listVoices', opts || {}),
+      removeApiKey: (opts) => call('realtimeVoice.removeApiKey', opts || {}),
+      start: (opts) => call('realtimeVoice.start', opts || {}),
+      startSession: (opts) => call('realtimeVoice.start', opts || {}),
+      sendAudio: (opts) => call('realtimeVoice.sendAudio', opts || {}),
+      sendText: (opts) => call('realtimeVoice.sendText', opts || {}),
+      sendToolResult: (opts) => call('realtimeVoice.sendToolResult', opts || {}),
+      stop: () => call('realtimeVoice.stop'),
+      endSession: () => call('realtimeVoice.stop'),
+    },
     // Microphone / speech-to-text + WAV recording
     mic: {
       isAvailable: () => call('mic.isAvailable'),
@@ -14107,6 +14127,23 @@ function setLibrary(list) {
       } catch (e) {
         console.warn('Mic stream listeners failed', e);
         micStreamListenersReady = false;
+      }
+    }
+
+    let realtimeVoiceListenersReady = false;
+    async function ensureRealtimeVoiceListeners() {
+      if (realtimeVoiceListenersReady) return;
+      if (typeof Capacitor === 'undefined' || !Capacitor.isNativePlatform()) return;
+      realtimeVoiceListenersReady = true;
+      try {
+        await RealtimeVoiceBridge.addListener('event', (data) => {
+          const payload = data || {};
+          try { postToMiniApp('realtimeVoice.event', payload); } catch (_) {}
+          try { if (payload.type) postToMiniApp('realtimeVoice.' + payload.type, payload); } catch (_) {}
+        });
+      } catch (e) {
+        console.warn('Realtime voice listeners failed', e);
+        realtimeVoiceListenersReady = false;
       }
     }
 
@@ -18415,6 +18452,52 @@ function setLibrary(list) {
           return await nativeCall(TtsBridge, 'getLanguages', {});
         case 'tts.setLanguage':
           return await nativeCall(TtsBridge, 'setLanguage', { lang: params.lang });
+
+        // ——— Native realtime voice ———
+        case 'realtimeVoice.isAvailable':
+          return Capacitor.isNativePlatform()
+            ? { available: true, native: true, providers: ['openai', 'xai'], transports: { openai: 'webrtc', xai: 'websocket' }, audioInput: 'pcm_s16le', audioOutput: true }
+            : { available: false, native: false, providers: [] };
+        case 'realtimeVoice.getStatus':
+        case 'realtimeVoice.setApiKey':
+        case 'realtimeVoice.hasApiKey':
+        case 'realtimeVoice.useConfiguredKey':
+        case 'realtimeVoice.listVoices':
+        case 'realtimeVoice.removeApiKey':
+        case 'realtimeVoice.start':
+        case 'realtimeVoice.setOutputRoute':
+        case 'realtimeVoice.listOutputs':
+        case 'realtimeVoice.sendAudio':
+        case 'realtimeVoice.sendText':
+        case 'realtimeVoice.sendToolResult':
+        case 'realtimeVoice.stop': {
+          requireNative(method);
+          const op = method.slice('realtimeVoice.'.length);
+          const opts = op === 'start' ? Object.assign({}, params, { tools: params.tools || [] }) : params;
+          if (op === 'setApiKey') return await nativeCall(RealtimeVoiceBridge, 'setApiKey', opts);
+          if (op === 'hasApiKey') return await nativeCall(RealtimeVoiceBridge, 'hasApiKey', opts);
+          if (op === 'useConfiguredKey') {
+            const providerId = String(opts.provider || '');
+            if (providerId !== 'openai' && providerId !== 'xai') throw new Error('Realtime voice can use only the configured OpenAI or xAI key.');
+            const runtime = buildAiRuntime(providerId);
+            if (!runtime || runtime.providerId !== providerId || !runtime.key || !runtime.key.trim()) throw new Error('No saved Forge AI key is configured for ' + providerId + '. Add it in Forge AI settings first.');
+            const saved = await nativeCall(RealtimeVoiceBridge, 'setConfiguredApiKey', { provider: providerId, apiKey: runtime.key });
+            return { configured: true, provider: providerId, source: 'forge-ai-settings', saved: !!saved?.saved };
+          }
+          if (op === 'listVoices') return await nativeCall(RealtimeVoiceBridge, 'listVoices', opts);
+          if (op === 'removeApiKey') return await nativeCall(RealtimeVoiceBridge, 'removeApiKey', opts);
+          if (op === 'getStatus') return await nativeCall(RealtimeVoiceBridge, 'getStatus', opts);
+          if (op === 'listOutputs') return await nativeCall(RealtimeVoiceBridge, 'listOutputs', {});
+          if (op === 'setOutputRoute') return await nativeCall(RealtimeVoiceBridge, 'setOutputRoute', opts);
+          if (op === 'start') {
+            await ensureRealtimeVoiceListeners();
+            return await nativeCall(RealtimeVoiceBridge, 'start', opts);
+          }
+          if (op === 'sendAudio') return await nativeCall(RealtimeVoiceBridge, 'sendAudio', opts);
+          if (op === 'sendText') return await nativeCall(RealtimeVoiceBridge, 'sendText', opts);
+          if (op === 'sendToolResult') return await nativeCall(RealtimeVoiceBridge, 'sendToolResult', opts);
+          return await nativeCall(RealtimeVoiceBridge, 'stop', {});
+        }
 
         // ——— Mic / STT ———
         case 'mic.isAvailable':

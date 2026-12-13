@@ -1,0 +1,96 @@
+#!/usr/bin/env node
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const manifest = JSON.parse(fs.readFileSync('samples/manifest.json', 'utf8'));
+const sample = fs.readFileSync('samples/Realtime_Voice_Chat.html', 'utf8');
+const host = fs.readFileSync('www/index.html', 'utf8');
+const plugin = fs.readFileSync('android/app/src/main/java/com/forge/live/RealtimeVoicePlugin.java', 'utf8');
+const build = fs.readFileSync('android/app/build.gradle', 'utf8');
+const activity = fs.readFileSync('android/app/src/main/java/com/forge/live/MainActivity.java', 'utf8');
+let passed = 0;
+function test(name, fn) { fn(); passed++; console.log('✓ ' + name); }
+test('new voice chat sample is in catalog and file set', () => {
+  const entry = manifest.samples.find(x => x.id === 'realtime-voice-chat');
+  assert.ok(entry); assert.equal(entry.file, 'Realtime_Voice_Chat.html');
+  assert.equal(entry.minimumForgeVersion, '2.7.121');
+  assert.match(sample, /forge-min-version" content="2\.7\.121/);
+  assert.ok(sample.includes('id="voice"'));
+});
+test('Forge AI Chat v9 clones v8.2 and requires Forge 2.7.121', () => {
+  const v9 = fs.readFileSync('samples/Forge_AI_Chat_v9.html', 'utf8');
+  const entry = manifest.samples.find(x => x.id === 'forge-ai-chat-v9');
+  assert.ok(entry); assert.equal(entry.file, 'Forge_AI_Chat_v9.html');
+  assert.equal(entry.minimumForgeVersion, '2.7.121');
+  assert.match(v9, /var APP_VERSION = 'v9'/);
+  assert.match(v9, /forge-min-version" content="2\.7\.121/);
+  assert.match(v9, /forge-minimum-version" content="2\.7\.121/);
+  assert.match(v9, /function runAgent|ai\.agent/);
+  assert.match(v9, /ai\.chat\(/);
+  assert.match(v9, /id="realtimeToggle"/);
+  assert.match(v9, /useConfiguredKey/);
+  assert.match(v9, /realtimeVoice\.start/);
+});
+test('sample retains text chat and adds voice button/provider choice', () => {
+  assert.match(sample, /host\.ai\.chat\(/);
+  assert.match(sample, /id="voiceProvider"/);
+  assert.match(sample, /host\.realtimeVoice\.start\(/);
+  assert.match(sample, /host\.realtimeVoice\.stop\(/);
+  assert.match(sample, /id="voiceOutput"/);
+  assert.match(sample, /loadAudioOutputs/);
+  for (const route of ['communication','earpiece','speaker','bluetooth']) assert.match(sample, new RegExp('value="' + route + '"'));
+  assert.match(sample, /host\.realtimeVoice\.setOutputRoute\(/);
+  assert.match(sample, /host\.realtimeVoice\.listOutputs\(/);
+  assert.match(sample, /host\.mic\.startStream\(/);
+  assert.match(sample, /realtimeVoice\.event/);
+  assert.match(sample, /forge-minimum-version" content="2\.7\.121/);
+  assert.match(sample, /Forge AI settings/);
+  assert.match(sample, /useConfiguredKey/);
+  assert.match(sample, /sendToolResult/);
+});
+test('inline sample JavaScript parses', () => {
+  const scripts = [...sample.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script\s*>/gi)].map(m => m[1]);
+  assert.ok(scripts.length); for (const code of scripts) new Function(code);
+});
+test('host routes native realtime voice calls and forwards typed events', () => {
+  for (const method of ['setApiKey','hasApiKey','listVoices','removeApiKey','isAvailable','start','setOutputRoute','sendAudio','sendText','sendToolResult','stop']) assert.match(host, new RegExp('realtimeVoice\\.' + method));
+  assert.match(host, /ensureRealtimeVoiceListeners/);
+  assert.match(host, /case 'realtimeVoice\.setOutputRoute'/);
+  assert.match(host, /case 'realtimeVoice\.useConfiguredKey'/);
+  assert.match(host, /buildAiRuntime\(providerId\)/);
+  assert.match(host, /nativeCall\(RealtimeVoiceBridge, 'setConfiguredApiKey'/);
+  assert.match(host, /case 'realtimeVoice\.listOutputs'/);
+  assert.match(host, /nativeCall\(RealtimeVoiceBridge, 'listOutputs'/);
+  assert.match(host, /postToMiniApp\('realtimeVoice\.event'/);
+});
+test('Android transport stores keys encrypted and defines provider adapters', () => {
+  assert.match(plugin, /AndroidKeyStore/); assert.match(plugin, /AES\/GCM\/NoPadding/);
+  assert.match(plugin, /api\.openai\.com\/v1\/realtime\/calls/);
+  assert.match(plugin, /wss:\/\/api\.x\.ai\/v1\/realtime/);
+  assert.match(plugin, /response\.function_call_arguments\.done/);
+  assert.match(plugin, /put\("transport", "binary"\)/);
+  assert.match(plugin, /socket\.send\(okio\.ByteString\.of\(pcm\)\)/);
+  assert.match(plugin, /session\.created/);
+  assert.match(plugin, /response\.output_audio_transcript\.delta/);
+  assert.match(plugin, /grok-transcribe/);
+  assert.match(plugin, /onMessage\(WebSocket webSocket, okio\.ByteString bytes\)/);
+  assert.match(plugin, /normalizeRealtimeTools/);
+  assert.match(plugin, /AudioTrack\.WRITE_BLOCKING/);
+  assert.match(plugin, /@PluginMethod public void setOutputRoute/);
+  assert.match(plugin, /@PluginMethod public void listOutputs/);
+  assert.match(plugin, /requestPermissionForAlias\("bluetooth"/);
+  assert.match(plugin, /forge_global_store_v1/);
+  assert.match(plugin, /setConfiguredApiKey/);
+  assert.match(plugin, /realtime_voice_api_key_/);
+  assert.match(plugin, /AndroidKeyStore/);
+  assert.match(plugin, /globalCredentials\(\)/);
+  assert.match(plugin, /@Permission\(alias = "bluetooth"/);
+  assert.match(plugin, /AudioRouteHelper\.apply\(getContext\(\), route\)/);
+  assert.match(plugin, /clearSticky\(getContext\(\)\)/);
+  assert.match(plugin, /attributesForRoute\(outputRoute\)/);
+  assert.match(plugin, /findPreferredDevice\(getContext\(\), outputRoute\)/);
+  assert.match(fs.readFileSync('android/app/src/main/java/com/forge/live/AudioRouteHelper.java', 'utf8'), /TYPE_BLE_SPEAKER/);
+  assert.match(activity, /registerPlugin\(RealtimeVoicePlugin\.class\)/);
+  assert.match(build, /io\.github\.webrtc-sdk:android/);
+});
+console.log(`\n${passed} realtime voice contract tests passed.`);

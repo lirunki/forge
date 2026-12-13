@@ -66,7 +66,7 @@ ForgeHost.app.storage.*                   // alias
 
 // Secrets (per-app, separate from storage.list, lightly obfuscated at rest — NOT a hardware vault)
 ForgeHost.secrets.get/set/remove/list/clear
-// Use for API tokens the mini-app needs; never put host AI keys in HTML.
+// Use for API tokens the mini-app needs; never put host AI keys in HTML. Native realtime voice keys use the global Forge credential store with Android Keystore encryption.
 ```
 
 ## Host AI (user's configured providers/keys — NEVER embed API keys in HTML)
@@ -206,6 +206,34 @@ await ForgeHost.ai.transcribe({ base64: chunk.base64, encoding:'pcm_s16le', samp
 In ForgeChat-hosted standalone HTML, owners can configure an app-specific provider allow-list and default from ForgeChat's Providers page. `ForgeHost.ai.listProviders()` returns only the app's allowed server providers and initializes to that default; `setProvider()` can switch only within the app allow-list. Chat, image, TTS, and transcription endpoints enforce the same server-side restriction. Existing apps without a saved provider selection retain the prior all-configured-provider behavior.
 
 In ForgeChat-hosted standalone HTML, `ai.transcribe` posts audio to the authenticated same-origin ForgeChat endpoint and tries only operator-configured OpenAI-compatible STT providers (including Groq/xAI where configured); API keys remain on the server. The in-page approval prompt explains that audio is sent to the provider and may incur charges. Audio is limited to 12 MiB and Gemini/local Ollama are not used as STT providers. With `timestamps:true`, the result includes normalized `{text, start, end}` segments when the provider returns timestamps.
+
+### Native realtime voice (Android)
+```js
+const voice = ForgeHost.realtimeVoice;
+await voice.isAvailable() // { available, native, providers:['openai','xai'], transports, outputRoutes, outputs }
+await voice.hasApiKey({ provider:'openai' }) // { configured }
+await voice.listVoices({ provider:'openai'|'xai' }) // { voices:[{id,name,label,providerId}], supported, source, warning? }; xAI choices are built-in IDs because its realtime API has no listing endpoint
+await voice.setApiKey({ provider:'openai'|'xai', apiKey }) // optional direct key; AES-GCM encrypted with Android Keystore
+await voice.useConfiguredKey({ provider:'openai'|'xai' }) // sync the selected saved Forge AI key securely to native voice storage (key is not returned to the mini-app)
+await ForgeHost.permissions.request('mic')
+ForgeHost.on('realtimeVoice.event', event => {
+  // typed: status, transcript, audio, tool_call, event, error. Text/audio/tool/error remain distinct.
+})
+ForgeHost.on('realtimeVoice.transcript', transcript => { /* role, text, final, itemId, eventType */ })
+ForgeHost.on('realtimeVoice.audio', audio => { /* direction, encoding, sampleRate, base64 or state */ })
+ForgeHost.on('realtimeVoice.tool_call', toolCall => { /* name, callId, arguments */ })
+await voice.start({ provider:'openai'|'xai', voice?, model?, instructions?, tools?, route? })
+await voice.setOutputRoute({ route:'communication'|'earpiece'|'speaker'|'bluetooth'|'wired'|'default'|'auto', sticky?:boolean }) // changes current session output immediately
+await voice.listOutputs() // attached output devices and route choices
+// OpenAI uses direct WebRTC audio tracks + data channel. xAI uses its documented realtime WebSocket and ForgeHost.mic PCM stream (binary PCM16 frames).
+await ForgeHost.mic.startStream({ sampleRate:24000, chunkMs:100, aec:true, noiseSuppressor:true }) // xAI input path
+ForgeHost.on('mic.pcm', ({base64,sampleRate}) => voice.sendAudio({base64,sampleRate})) // xAI only; OpenAI WebRTC captures mic natively
+await voice.sendText({ text })
+await voice.sendToolResult({ callId, result: JSON.stringify(result) })
+await ForgeHost.mic.stopStream(); await voice.stop()
+await voice.removeApiKey({ provider:'openai' })
+```
+Provider differences are intentionally retained: OpenAI realtime has documented WebRTC signaling; xAI's published realtime transport is WebSocket (its WebRTC demonstration requires a separate relay). Voice credentials are shared app-global native credentials encrypted at rest with Android Keystore, remain on this device, and are not uploaded to ForgeChat; do not use this API in hosted/browser apps or expose long-lived keys in HTML. This native session API is separate from `ForgeHost.ai` configured hosted-provider credentials.
 
 ### Live translate session (Patches 3–4)
 ```js

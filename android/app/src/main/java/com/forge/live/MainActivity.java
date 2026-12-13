@@ -27,6 +27,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(TtsBridgePlugin.class);
         registerPlugin(AudioRouteBridgePlugin.class);
         registerPlugin(MicBridgePlugin.class);
+        registerPlugin(RealtimeVoicePlugin.class);
         registerPlugin(CameraBridgePlugin.class);
         registerPlugin(FilesBridgePlugin.class);
         registerPlugin(TermuxBridgePlugin.class);

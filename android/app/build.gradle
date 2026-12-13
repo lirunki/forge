@@ -28,8 +28,8 @@ android {
         applicationId "com.forge.live"
         minSdk 24
         targetSdk 36
-        versionCode 269
-        versionName "2.7.119"
+        versionCode 271
+        versionName "2.7.121"
     }
 
     // Two distribution flavors sharing one source tree:
@@ -108,6 +108,8 @@ dependencies {
     implementation 'com.google.android.material:material:1.11.0'
     implementation 'com.google.zxing:core:3.5.3'
     implementation 'org.json:json:20231013'
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+    implementation 'io.github.webrtc-sdk:android:125.6422.07'
 
     // CameraX in-process capture (replaces flaky OEM IMAGE_CAPTURE)
     implementation 'androidx.camera:camera-core:1.4.2'

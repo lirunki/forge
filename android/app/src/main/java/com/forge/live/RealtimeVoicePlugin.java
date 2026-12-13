@@ -1,0 +1,559 @@
+package com.forge.live;
+
+import android.media.AudioAttributes;
+import android.media.AudioDeviceInfo;
+import android.media.AudioFormat;
+import android.os.Build;
+import android.media.AudioTrack;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
+import android.util.Base64;
+import com.getcapacitor.JSObject;
+import com.getcapacitor.Plugin;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.CapacitorPlugin;
+import com.getcapacitor.annotation.Permission;
+import com.getcapacitor.annotation.PermissionCallback;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyStore;
+import java.util.Arrays;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
+import okhttp3.MediaType;
+import okhttp3.MultipartBody;
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.RequestBody;
+import okhttp3.Response;
+import okhttp3.WebSocket;
+import okhttp3.WebSocketListener;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import org.webrtc.AudioSource;
+import org.webrtc.DataChannel;
+import org.webrtc.audio.AudioDeviceModule;
+import org.webrtc.IceCandidate;
+import org.webrtc.MediaConstraints;
+import org.webrtc.MediaStream;
+import org.webrtc.PeerConnection;
+import org.webrtc.PeerConnectionFactory;
+import org.webrtc.SdpObserver;
+import org.webrtc.SessionDescription;
+import org.webrtc.audio.JavaAudioDeviceModule;
+
+/** Native realtime voice transport. Provider keys are AES-GCM encrypted with an Android Keystore key. */
+@CapacitorPlugin(name = "RealtimeVoice", permissions = {@Permission(alias = "bluetooth", strings = {"android.permission.BLUETOOTH_CONNECT"})})
+public class RealtimeVoicePlugin extends Plugin {
+    private static final String PREFS = "forge_realtime_voice_v1";
+    private static final String KEY_ALIAS = "forge_realtime_voice_key_v1";
+    private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final ExecutorService audioWriter = Executors.newSingleThreadExecutor();
+    private final OkHttpClient http = new OkHttpClient.Builder().build();
+    private volatile WebSocket socket;
+    private volatile PeerConnectionFactory factory;
+    private volatile PeerConnection peer;
+    private volatile DataChannel dataChannel;
+    private volatile org.webrtc.AudioTrack remoteAudioTrack;
+    private volatile org.webrtc.AudioTrack localAudioTrack;
+    private volatile AudioSource localAudioSource;
+    private volatile AudioDeviceModule audioDeviceModule;
+    private volatile android.media.AudioTrack pcmPlayer;
+    private volatile String provider = "";
+    private volatile String voice = "";
+    private volatile String model = "";
+    private volatile boolean connected = false;
+    private volatile boolean starting = false;
+    private volatile int pcmRate = 24000;
+    private volatile int sessionPcmRate = 24000;
+    private volatile String outputRoute = AudioRouteHelper.ROUTE_COMMUNICATION;
+    private final AtomicBoolean iceNegotiationStarted = new AtomicBoolean(false);
+    private volatile String pendingSdp;
+    private volatile JSONObject pendingSession;
+    private volatile String pendingKey;
+    private final java.util.concurrent.ConcurrentHashMap<String, JSONObject> pendingToolCalls = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private android.content.SharedPreferences globalCredentials() {
+        return getContext().getApplicationContext().getSharedPreferences("forge_global_store_v1", android.content.Context.MODE_PRIVATE);
+    }
+
+    private String storedCredential(String providerId) {
+        android.content.SharedPreferences global = globalCredentials();
+        String name = "realtime_voice_api_key_" + providerId;
+        String packed = global.getString(name, null);
+        if (packed != null) return packed;
+        android.content.SharedPreferences legacy = getContext().getSharedPreferences(PREFS, 0);
+        packed = legacy.getString("key_" + providerId, null);
+        if (packed != null) {
+            global.edit().putString(name, packed).apply();
+            legacy.edit().remove("key_" + providerId).apply();
+        }
+        return packed;
+    }
+
+    @PluginMethod public void setApiKey(PluginCall call) {
+        String p = normalizeProvider(call.getString("provider", ""));
+        String key = call.getString("apiKey", "");
+        if (p.isEmpty() || key == null || key.trim().isEmpty()) { call.reject("provider and apiKey are required"); return; }
+        try {
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKeystoreKey());
+            byte[] nonce = cipher.getIV();
+            byte[] encrypted = cipher.doFinal(key.trim().getBytes(StandardCharsets.UTF_8));
+            String packed = Base64.encodeToString(nonce, Base64.NO_WRAP) + ":" + Base64.encodeToString(encrypted, Base64.NO_WRAP);
+            android.content.SharedPreferences global = globalCredentials();
+            global.edit().putString("realtime_voice_api_key_" + p, packed).apply();
+            getContext().getSharedPreferences(PREFS, 0).edit().remove("key_" + p).apply();
+            JSObject result = new JSObject(); result.put("saved", true); result.put("provider", p); result.put("storage", "forge_global_store"); call.resolve(result);
+        } catch (Exception e) { call.reject("Could not store provider key securely: " + safeMessage(e), e); }
+    }
+
+    @PluginMethod public void setConfiguredApiKey(PluginCall call) {
+        String p = normalizeProvider(call.getString("provider", ""));
+        if (p.isEmpty()) { call.reject("provider must be openai or xai"); return; }
+        String key = call.getString("apiKey", "");
+        if (key == null || key.trim().isEmpty()) { call.reject("Configured Forge AI key is empty"); return; }
+        try {
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKeystoreKey());
+            byte[] nonce = cipher.getIV();
+            byte[] encrypted = cipher.doFinal(key.trim().getBytes(StandardCharsets.UTF_8));
+            String packed = Base64.encodeToString(nonce, Base64.NO_WRAP) + ":" + Base64.encodeToString(encrypted, Base64.NO_WRAP);
+            globalCredentials().edit().putString("realtime_voice_api_key_" + p, packed).apply();
+            JSObject result = new JSObject(); result.put("saved", true); result.put("provider", p); result.put("source", "forge_ai_settings"); call.resolve(result);
+        } catch (Exception e) { call.reject("Could not import Forge AI credential securely: " + safeMessage(e), e); }
+    }
+
+    @PluginMethod public void hasApiKey(PluginCall call) {
+        String p = normalizeProvider(call.getString("provider", ""));
+        if (p.isEmpty()) { call.reject("provider must be openai or xai"); return; }
+        boolean configured = storedCredential(p) != null;
+        JSObject o = new JSObject(); o.put("provider", p); o.put("configured", configured); call.resolve(o);
+    }
+
+    @PluginMethod public void removeApiKey(PluginCall call) {
+        String p = normalizeProvider(call.getString("provider", ""));
+        if (p.isEmpty()) { call.reject("provider must be openai or xai"); return; }
+        storedCredential(p);
+        globalCredentials().edit().remove("realtime_voice_api_key_" + p).apply();
+        JSObject o = new JSObject(); o.put("removed", true); o.put("provider", p); call.resolve(o);
+    }
+
+    @PluginMethod public void listVoices(PluginCall call) {
+        String p = normalizeProvider(call.getString("provider", ""));
+        String key = readApiKey(p);
+        if (p.isEmpty()) { call.reject("provider must be openai or xai"); return; }
+        if (p.equals("openai")) {
+            try {
+                JSONArray voices = new JSONArray();
+                for (String id : new String[]{"alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse", "marin", "cedar"}) voices.put(new JSONObject().put("id", id).put("name", id).put("label", id).put("providerId", id));
+                call.resolve(new JSObject().put("provider", p).put("voices", voices).put("supported", true).put("source", "documented-static-list"));
+            } catch (Exception e) { call.reject("Could not list OpenAI voices", e); }
+            return;
+        }
+        if (key == null) {
+            try { call.resolve(new JSObject().put("provider", p).put("voices", builtInXaiVoices()).put("supported", false).put("source", "fallback").put("warning", "No key configured; showing built-in voices")); }
+            catch (Exception e) { call.reject("Could not list xAI voices", e); }
+            return;
+        }
+        try {
+            JSONArray normalized = builtInXaiVoices();
+            call.resolve(new JSObject().put("provider", p).put("voices", normalized).put("supported", false).put("source", "built-in").put("warning", "xAI realtime exposes provider voice IDs; listing is not available through the voice session API"));
+        } catch (Exception e) { call.reject("Could not list xAI voices", e); }
+    }
+
+    private static JSONArray builtInXaiVoices() throws Exception {
+        JSONArray voices = new JSONArray();
+        for (String[] item : new String[][]{{"ara", "Warm and friendly"}, {"eve", "Expressive"}, {"leo", "Authoritative"}, {"rex", "Confident and clear"}, {"sal", "Smooth and balanced"}}) voices.put(new JSONObject().put("id", item[0]).put("name", item[0]).put("label", item[0] + " — " + item[1]).put("providerId", item[0]));
+        return voices;
+    }
+
+    @PluginMethod public void isAvailable(PluginCall call) { call.resolve(new JSObject().put("available", true).put("native", true).put("providers", new JSONArray().put("openai").put("xai")).put("transports", new JSObject().put("openai", "webrtc").put("xai", "websocket")).put("outputRoutes", AudioRouteHelper.supportedRoutesArray()).put("outputs", AudioRouteHelper.listOutputDevices(getContext()))); }
+
+    @PluginMethod public void listOutputs(PluginCall call) {
+        JSObject o = new JSObject(); o.put("outputs", AudioRouteHelper.listOutputDevices(getContext())); o.put("supportedRoutes", AudioRouteHelper.supportedRoutesArray()); o.put("route", AudioRouteHelper.getStickyRoute()); o.put("applied", AudioRouteHelper.getLastApplied()); call.resolve(o);
+    }
+
+    @PluginMethod public void getStatus(PluginCall call) {
+        JSObject o = new JSObject(); o.put("native", true); o.put("connected", connected); o.put("connecting", starting); o.put("provider", provider); o.put("outputRoute", outputRoute); o.put("outputs", AudioRouteHelper.listOutputDevices(getContext()));
+        o.put("openaiConfigured", storedCredential("openai") != null);
+        o.put("xaiConfigured", storedCredential("xai") != null); call.resolve(o);
+    }
+
+    @PluginMethod public void start(PluginCall call) {
+        if (starting || connected) { call.reject("A realtime voice session is already active"); return; }
+        String p = normalizeProvider(call.getString("provider", ""));
+        String k = readApiKey(p);
+        if (p.isEmpty() || k == null) { call.reject("Save an API key for the selected provider first"); return; }
+        provider = p; voice = call.getString("voice", p.equals("xai") ? "eve" : "marin");
+        model = call.getString("model", p.equals("xai") ? "grok-voice-latest" : "gpt-realtime-2.1");
+        String instructions = call.getString("instructions", "You are a helpful voice assistant. Keep responses conversational and concise.");
+        JSONArray tools = call.getArray("tools", new com.getcapacitor.JSArray());
+        starting = true; iceNegotiationStarted.set(false); pendingSdp = null; emit("status", new JSObject().put("state", "connecting").put("provider", p));
+        outputRoute = AudioRouteHelper.normalize(call.getString("route", AudioRouteHelper.ROUTE_COMMUNICATION));
+        boolean requestBluetoothPermission = AudioRouteHelper.ROUTE_BLUETOOTH.equals(outputRoute) && Build.VERSION.SDK_INT >= 31 && getContext().checkSelfPermission("android.permission.BLUETOOTH_CONNECT") != android.content.pm.PackageManager.PERMISSION_GRANTED;
+        String routeWarning = requestBluetoothPermission ? "Nearby devices permission will be requested when Bluetooth output is selected after connecting." : null;
+        if (requestBluetoothPermission) outputRoute = AudioRouteHelper.ROUTE_COMMUNICATION;
+        String appliedRoute = AudioRouteHelper.apply(getContext(), outputRoute);
+        emit("route", new JSObject().put("route", outputRoute).put("applied", appliedRoute).put("warning", routeWarning == null ? AudioRouteHelper.getLastError() : routeWarning));
+        if (p.equals("openai")) startOpenAi(k, instructions, tools, call); else startXai(k, instructions, tools, call);
+        call.resolve(new JSObject().put("started", true).put("provider", p));
+    }
+
+    private void startXai(String key, String instructions, JSONArray tools, PluginCall call) {
+        String url = "wss://api.x.ai/v1/realtime?model=" + encode(model);
+        Request request = new Request.Builder().url(url).header("Authorization", "Bearer " + key).build();
+        socket = http.newWebSocket(request, new WebSocketListener() {
+            @Override public void onOpen(WebSocket webSocket, Response response) {
+                try {
+                    JSONObject session = new JSONObject().put("voice", voice).put("instructions", instructions)
+                        .put("audio", new JSONObject().put("input", new JSONObject().put("format", new JSONObject().put("type", "audio/pcm").put("rate", 24000)))
+                            .put("output", new JSONObject().put("format", new JSONObject().put("type", "audio/pcm").put("rate", 24000))))
+                        .put("turn_detection", new JSONObject().put("type", "server_vad"));
+                    session.getJSONObject("audio").getJSONObject("input").put("transcription", new JSONObject().put("model", "grok-transcribe"));
+                    session.getJSONObject("audio").getJSONObject("input").put("transport", "binary");
+                    session.getJSONObject("audio").getJSONObject("output").put("transport", "binary");
+                    sessionPcmRate = 24000; pcmRate = sessionPcmRate;
+                    if (tools.length() > 0) session.put("tools", normalizeRealtimeTools(tools));
+                    webSocket.send(new JSONObject().put("type", "session.update").put("session", session).toString());
+                    pcmRate = 24000;
+                } catch (Exception e) { fail("Could not configure xAI realtime: " + safeMessage(e)); }
+            }
+            @Override public void onMessage(WebSocket webSocket, String text) { handleProviderEvent(text); }
+            @Override public void onMessage(WebSocket webSocket, okio.ByteString bytes) {
+                byte[] pcm = bytes.toByteArray();
+                emit("audio", new JSObject().put("provider", "xai").put("direction", "output").put("encoding", "pcm_s16le").put("sampleRate", sessionPcmRate).put("bytes", pcm.length).put("base64", Base64.encodeToString(pcm, Base64.NO_WRAP)));
+                playPcm(pcm);
+            }
+            @Override public void onFailure(WebSocket webSocket, Throwable t, Response response) { fail("xAI realtime connection failed: " + safeMessage(t)); }
+            @Override public void onClosed(WebSocket webSocket, int code, String reason) { boolean wasActive = connected || starting; connected = false; starting = false; if (wasActive) { stopInternal(); emit("status", new JSObject().put("state", "disconnected").put("reason", reason)); } }
+        });
+    }
+
+    private void startOpenAi(String key, String instructions, JSONArray tools, PluginCall call) {
+        worker.execute(() -> {
+            try {
+                initWebRtc();
+                PeerConnection.RTCConfiguration config = new PeerConnection.RTCConfiguration(Arrays.asList(
+                    new PeerConnection.IceServer("stun:stun.l.google.com:19302")));
+                config.sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN;
+                peer = factory.createPeerConnection(config, new PeerConnection.Observer() {
+                    @Override public void onSignalingChange(PeerConnection.SignalingState state) {}
+                    @Override public void onIceConnectionChange(PeerConnection.IceConnectionState state) {
+                        if (state == PeerConnection.IceConnectionState.CONNECTED || state == PeerConnection.IceConnectionState.COMPLETED) { connected = true; starting = false; emit("status", new JSObject().put("state", "connected").put("provider", "openai").put("outputRoute", outputRoute)); }
+                        else if (state == PeerConnection.IceConnectionState.FAILED || (state == PeerConnection.IceConnectionState.CLOSED && (starting || connected))) fail("OpenAI WebRTC connection " + state.name().toLowerCase(Locale.US));
+                    }
+                    @Override public void onIceConnectionReceivingChange(boolean b) {}
+                    @Override public void onIceGatheringChange(PeerConnection.IceGatheringState state) {
+                        if (state == PeerConnection.IceGatheringState.COMPLETE) postPendingOpenAiOffer();
+                    }
+                    @Override public void onIceCandidate(IceCandidate candidate) {}
+                    @Override public void onIceCandidatesRemoved(IceCandidate[] candidates) {}
+                    @Override public void onAddStream(MediaStream stream) {}
+                    @Override public void onRemoveStream(MediaStream stream) {}
+                    @Override public void onDataChannel(DataChannel channel) { dataChannel = channel; observeDataChannel(channel); }
+                    @Override public void onRenegotiationNeeded() {}
+                    @Override public void onAddTrack(org.webrtc.RtpReceiver receiver, MediaStream[] streams) {
+                        if (receiver.track() instanceof org.webrtc.AudioTrack) remoteAudioTrack = (org.webrtc.AudioTrack) receiver.track();
+                    }
+                });
+                if (peer == null) throw new Exception("Could not create WebRTC peer connection");
+                dataChannel = peer.createDataChannel("oai-events", new DataChannel.Init()); observeDataChannel(dataChannel);
+                localAudioSource = factory.createAudioSource(new MediaConstraints());
+                localAudioTrack = factory.createAudioTrack("forge-mic", localAudioSource);
+                peer.addTrack(localAudioTrack, Arrays.asList("forge-voice"));
+                JSONObject session = new JSONObject().put("type", "realtime").put("model", model).put("instructions", instructions)
+                    .put("audio", new JSONObject().put("input", new JSONObject().put("transcription", new JSONObject().put("model", "gpt-4o-mini-transcribe")))
+                        .put("output", new JSONObject().put("voice", voice)));
+                if (tools.length() > 0) session.put("tools", normalizeRealtimeTools(tools)).put("tool_choice", "auto");
+                createOffer(session, key);
+            } catch (Exception e) { fail("OpenAI WebRTC setup failed: " + safeMessage(e)); }
+        });
+    }
+
+    private JSONArray normalizeRealtimeTools(JSONArray tools) throws Exception {
+        JSONArray out = new JSONArray();
+        for (int i = 0; i < tools.length(); i++) {
+            JSONObject tool = tools.optJSONObject(i);
+            if (tool == null) continue;
+            JSONObject fn = tool.optJSONObject("function");
+            if (fn == null) fn = tool;
+            String name = fn.optString("name", "");
+            if (name.isEmpty()) continue;
+            out.put(new JSONObject().put("type", "function").put("name", name).put("description", fn.optString("description", ""))
+                .put("parameters", fn.optJSONObject("parameters") == null ? new JSONObject().put("type", "object").put("properties", new JSONObject()) : fn.optJSONObject("parameters")));
+        }
+        return out;
+    }
+
+    private void initWebRtc() {
+        PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(getContext()).createInitializationOptions());
+        audioDeviceModule = JavaAudioDeviceModule.builder(getContext()).setUseHardwareAcousticEchoCanceler(true).setUseHardwareNoiseSuppressor(true).createAudioDeviceModule();
+        factory = PeerConnectionFactory.builder().setAudioDeviceModule(audioDeviceModule).createPeerConnectionFactory();
+    }
+
+    private void createOffer(JSONObject session, String key) {
+        peer.createOffer(new SdpObserver() {
+            @Override public void onCreateSuccess(SessionDescription offer) {
+                pendingSdp = offer.description; pendingSession = session; pendingKey = key;
+                peer.setLocalDescription(new SdpObserver() {
+                    @Override public void onSetSuccess() { postPendingOpenAiOffer(); }
+                    @Override public void onSetFailure(String e) { fail("Could not set local WebRTC offer: " + e); }
+                    @Override public void onCreateSuccess(SessionDescription d) {}
+                    @Override public void onCreateFailure(String e) { fail(e); }
+                }, offer);
+            }
+            @Override public void onSetSuccess() {}
+            @Override public void onCreateFailure(String e) { fail("Could not create WebRTC offer: " + e); }
+            @Override public void onSetFailure(String e) { fail(e); }
+        }, new MediaConstraints());
+    }
+
+    private void postPendingOpenAiOffer() {
+        if (peer == null || pendingSdp == null || peer.iceGatheringState() != PeerConnection.IceGatheringState.COMPLETE || !iceNegotiationStarted.compareAndSet(false, true)) return;
+        final String offerSdp = peer.getLocalDescription() != null ? peer.getLocalDescription().description : pendingSdp;
+        final JSONObject session = pendingSession; final String key = pendingKey;
+        worker.execute(() -> {
+            try {
+                RequestBody body = new MultipartBody.Builder().setType(MultipartBody.FORM)
+                    .addFormDataPart("sdp", offerSdp).addFormDataPart("session", session.toString()).build();
+                Request request = new Request.Builder().url("https://api.openai.com/v1/realtime/calls").header("Authorization", "Bearer " + key).header("Accept", "application/sdp").post(body).build();
+                try (Response response = http.newCall(request).execute()) {
+                    String answer = response.body() != null ? response.body().string() : "";
+                    if (!response.isSuccessful()) throw new Exception("OpenAI rejected WebRTC setup (HTTP " + response.code() + "): " + answer.substring(0, Math.min(400, answer.length())));
+                    peer.setRemoteDescription(new SdpObserver() {
+                        @Override public void onSetSuccess() { starting = false; if (outputRoute != null && !AudioRouteHelper.ROUTE_COMMUNICATION.equals(outputRoute) && !AudioRouteHelper.ROUTE_BLUETOOTH.equals(outputRoute)) AudioRouteHelper.apply(getContext(), outputRoute); }
+                        @Override public void onSetFailure(String e) { fail("OpenAI SDP answer rejected: " + e); }
+                        @Override public void onCreateSuccess(SessionDescription d) {}
+                        @Override public void onCreateFailure(String e) { fail(e); }
+                    }, new SessionDescription(SessionDescription.Type.ANSWER, answer));
+                }
+            } catch (Exception e) { fail("OpenAI session negotiation failed: " + safeMessage(e)); }
+        });
+    }
+
+    private void observeDataChannel(DataChannel channel) {
+        channel.registerObserver(new DataChannel.Observer() {
+            @Override public void onBufferedAmountChange(long amount) {}
+            @Override public void onStateChange() { if (channel.state() == DataChannel.State.OPEN && "openai".equals(provider)) { connected = true; starting = false; emit("status", new JSObject().put("state", "connected").put("provider", "openai").put("outputRoute", outputRoute)); } }
+            @Override public void onMessage(DataChannel.Buffer buffer) {
+                try { java.nio.ByteBuffer b = buffer.data; byte[] bytes = new byte[b.remaining()]; b.get(bytes); handleProviderEvent(new String(bytes, StandardCharsets.UTF_8)); }
+                catch (Exception e) { emitError("Could not parse realtime data-channel event"); }
+            }
+        });
+    }
+
+    @PluginMethod public void setOutputRoute(PluginCall call) {
+        if (!starting && !connected) { call.reject("Realtime voice session is not active"); return; }
+        String raw = call.getString("route", call.getString("output", ""));
+        if (raw == null || raw.trim().isEmpty()) { call.reject("route is required"); return; }
+        String route = AudioRouteHelper.normalize(raw);
+        if (!Arrays.asList(AudioRouteHelper.ROUTE_AUTO, AudioRouteHelper.ROUTE_DEFAULT, AudioRouteHelper.ROUTE_SPEAKER, AudioRouteHelper.ROUTE_EARPIECE, AudioRouteHelper.ROUTE_WIRED, AudioRouteHelper.ROUTE_BLUETOOTH, AudioRouteHelper.ROUTE_COMMUNICATION).contains(route)) { call.reject("Unsupported audio output route"); return; }
+        if (AudioRouteHelper.ROUTE_BLUETOOTH.equals(route) && Build.VERSION.SDK_INT >= 31 && getContext().checkSelfPermission("android.permission.BLUETOOTH_CONNECT") != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissionForAlias("bluetooth", call, "bluetoothRoutePermCallback");
+            return;
+        }
+        applyOutputRoute(call, route);
+    }
+
+    @PermissionCallback
+    private void bluetoothRoutePermCallback(PluginCall call) {
+        if (Build.VERSION.SDK_INT >= 31 && getContext().checkSelfPermission("android.permission.BLUETOOTH_CONNECT") != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            call.reject("Nearby devices permission is required to route voice to Bluetooth.");
+            return;
+        }
+        String route = AudioRouteHelper.normalize(call.getString("route", call.getString("output", "bluetooth")));
+        applyOutputRoute(call, route);
+    }
+
+    private void applyOutputRoute(PluginCall call, String route) {
+        outputRoute = route;
+        String applied = AudioRouteHelper.apply(getContext(), route);
+        String trackWarning = AudioRouteHelper.getLastError();
+        if (Build.VERSION.SDK_INT >= 23) {
+            synchronized (this) {
+                if (pcmPlayer != null) {
+                    AudioDeviceInfo preferred = AudioRouteHelper.findPreferredDevice(getContext(), route);
+                    try {
+                        if (!pcmPlayer.setPreferredDevice(preferred)) trackWarning = "AudioTrack could not bind the selected output; Android may use its default route";
+                    } catch (Exception e) { trackWarning = "Could not change PCM playback device: " + safeMessage(e); }
+                }
+            }
+        }
+        JSObject result = AudioRouteHelper.statusObject(getContext());
+        result.put("ok", true); result.put("requested", route); result.put("applied", applied);
+        boolean sticky = !Boolean.FALSE.equals(call.getBoolean("sticky", true));
+        if (sticky) AudioRouteHelper.setSticky(route);
+        else AudioRouteHelper.clearSticky(getContext());
+        result.put("stickySet", sticky);
+        String warning = trackWarning != null ? trackWarning : AudioRouteHelper.getLastError();
+        if (warning != null) result.put("warning", warning);
+        call.resolve(result);
+        emit("route", new JSObject().put("route", route).put("applied", applied).put("warning", warning));
+    }
+
+    @PluginMethod public void sendAudio(PluginCall call) {
+        String b64 = call.getString("base64", ""); int rate = call.getInt("sampleRate", 24000);
+        try {
+            byte[] pcm = Base64.decode(b64, Base64.DEFAULT);
+            if ("xai".equals(provider) && socket != null && connected) {
+                if (rate != sessionPcmRate) pcm = resamplePcm(pcm, rate, sessionPcmRate);
+                socket.send(okio.ByteString.of(pcm));
+            } else if ("openai".equals(provider) && localAudioTrack != null && connected) {
+                // OpenAI direct WebRTC sends live microphone from the native WebRTC audio device.
+                // PCM event fallback is intentionally not looped into the track to avoid duplicates.
+                call.resolve(new JSObject().put("sent", false).put("transport", "webrtc-audio-track")); return;
+            } else { call.reject("Realtime voice is not connected"); return; }
+            call.resolve(new JSObject().put("sent", true));
+        } catch (Exception e) { call.reject("Could not send realtime audio: " + safeMessage(e), e); }
+    }
+
+    @PluginMethod public void sendText(PluginCall call) {
+        String text = call.getString("text", ""); if (text == null || text.trim().isEmpty()) { call.reject("text is required"); return; }
+        try {
+            JSONObject item = new JSONObject().put("type", "conversation.item.create").put("item", new JSONObject().put("type", "message").put("role", "user").put("content", new JSONArray().put(new JSONObject().put("type", "input_text").put("text", text))));
+            if ("xai".equals(provider) && socket != null) { socket.send(item.toString()); socket.send(new JSONObject().put("type", "response.create").toString()); }
+            else sendDataChannel(item.toString());
+            call.resolve(new JSObject().put("sent", true));
+        } catch (Exception e) { call.reject("Could not send text: " + safeMessage(e), e); }
+    }
+
+    @PluginMethod public void sendToolResult(PluginCall call) {
+        String callId = call.getString("callId", ""), result = call.getString("result", "{}");
+        if (callId.isEmpty()) { call.reject("callId is required"); return; }
+        try {
+            JSONObject output = new JSONObject().put("type", "function_call_output").put("call_id", callId).put("output", result);
+            JSONObject item = new JSONObject().put("type", "conversation.item.create").put("item", output);
+            if ("xai".equals(provider) && socket != null) socket.send(item.toString());
+            else sendDataChannel(item.toString());
+            if ("xai".equals(provider) && socket != null) socket.send(new JSONObject().put("type", "response.create").toString());
+            else sendDataChannel(new JSONObject().put("type", "response.create").toString());
+            call.resolve(new JSObject().put("sent", true));
+        } catch (Exception e) { call.reject("Could not send tool result: " + safeMessage(e), e); }
+    }
+
+    @PluginMethod public void stop(PluginCall call) { stopInternal(); call.resolve(new JSObject().put("stopped", true)); }
+
+    private void stopInternal() {
+        starting = false; connected = false; pendingToolCalls.clear(); iceNegotiationStarted.set(false); pendingSdp = null; pendingSession = null; pendingKey = null;
+        try { if (socket != null) socket.close(1000, "session ended"); } catch (Exception ignored) {} socket = null;
+        try { if (dataChannel != null) dataChannel.close(); } catch (Exception ignored) {} dataChannel = null;
+        try { if (peer != null) peer.close(); } catch (Exception ignored) {} peer = null;
+        try { if (localAudioTrack != null) localAudioTrack.dispose(); } catch (Exception ignored) {} localAudioTrack = null;
+        try { if (remoteAudioTrack != null) remoteAudioTrack.setEnabled(false); } catch (Exception ignored) {} remoteAudioTrack = null;
+        try { if (localAudioSource != null) localAudioSource.dispose(); } catch (Exception ignored) {} localAudioSource = null;
+        try { if (factory != null) factory.dispose(); } catch (Exception ignored) {} factory = null;
+        try { if (audioDeviceModule != null) audioDeviceModule.release(); } catch (Exception ignored) {} audioDeviceModule = null;
+        stopPcmPlayer(); AudioRouteHelper.restore(getContext());
+        emit("status", new JSObject().put("state", "disconnected").put("provider", provider));
+    }
+
+    private void handleProviderEvent(String raw) {
+        try {
+            JSONObject event = new JSONObject(raw); String type = event.optString("type", "unknown");
+            if ("session.created".equals(type) || "session.updated".equals(type) || "xai.ready".equals(type)) { connected = true; starting = false; emit("status", new JSObject().put("state", "connected").put("provider", provider).put("outputRoute", outputRoute)); }
+            if (("response.output_audio.delta".equals(type) || "response.audio.delta".equals(type)) && "xai".equals(provider)) {
+                String audio = event.optString("delta", "");
+                emit("audio", new JSObject().put("provider", provider).put("direction", "output").put("encoding", "pcm_s16le").put("sampleRate", sessionPcmRate).put("base64", audio));
+                playPcm(audio);
+            }
+            if (type.equals("response.output_audio.done")) emit("audio", new JSObject().put("provider", provider).put("direction", "output").put("state", "finished").put("encoding", "webrtc"));
+            if ("xai".equals(provider) && (type.equals("response.output_audio_transcript.delta") || type.equals("response.output_audio_transcript.done"))) emit("transcript", new JSObject().put("provider", provider).put("role", "assistant").put("text", event.optString("delta", event.optString("transcript", ""))).put("final", type.endsWith(".done")).put("itemId", event.optString("item_id", "")).put("eventType", type));
+            if (type.contains("transcription") || type.contains("transcript") || type.contains("text")) {
+                String text = event.optString("transcript", event.optString("text", event.optString("delta", "")));
+                String role = type.contains("input_audio") ? "user" : "assistant";
+                boolean done = type.endsWith(".completed") || type.endsWith(".done");
+                String itemId = event.optString("item_id", "");
+                if (type.endsWith(".delta") || type.endsWith(".updated")) emit("transcript", new JSObject().put("provider", provider).put("role", role).put("text", text).put("final", false).put("itemId", itemId).put("eventType", type));
+                else if (done) emit("transcript", new JSObject().put("provider", provider).put("role", role).put("text", text).put("final", true).put("itemId", itemId).put("eventType", type));
+            }
+            if (type.equals("response.output_item.added") || type.equals("response.output_item.done")) {
+                JSONObject item = event.optJSONObject("item");
+                if (item != null && item.optString("type", "").equals("function_call")) {
+                    String callId = item.optString("call_id", "");
+                    if (!callId.isEmpty()) pendingToolCalls.put(callId, item);
+                }
+            }
+            if (type.equals("response.function_call_arguments.done")) {
+                JSONObject item = event.optJSONObject("item");
+                String callId = event.optString("call_id", item == null ? "" : item.optString("call_id", ""));
+                JSONObject known = callId.isEmpty() ? null : pendingToolCalls.remove(callId);
+                String name = event.optString("name", item == null ? "" : item.optString("name", known == null ? "" : known.optString("name", "")));
+                if (name.isEmpty() && known != null) name = known.optString("name", "");
+                String arguments = event.optString("arguments", item == null ? "{}" : item.optString("arguments", "{}"));
+                if (!name.isEmpty() && !callId.isEmpty()) emit("tool_call", new JSObject().put("provider", provider).put("name", name).put("callId", callId).put("arguments", arguments).put("eventType", type));
+            }
+            if (type.equals("response.done") || type.equals("input_audio_buffer.speech_started") || type.equals("input_audio_buffer.speech_stopped")) emit("event", new JSObject().put("provider", provider).put("event", event));
+            if ((type.equals("response.created") || type.equals("response.output_audio.started")) && "xai".equals(provider)) emit("event", new JSObject().put("provider", provider).put("event", event));
+            if ("error".equals(type)) emitError(event.optJSONObject("error") != null ? event.optJSONObject("error").optString("message", "Realtime provider error") : "Realtime provider error");
+        } catch (Exception e) { emitError("Invalid realtime event"); }
+    }
+
+    private void playPcm(String b64) {
+        try { playPcm(Base64.decode(b64, Base64.DEFAULT)); }
+        catch (Exception e) { emitError("Invalid realtime audio: " + safeMessage(e)); }
+    }
+    private void playPcm(byte[] data) {
+        if (data == null || data.length == 0) return;
+        final byte[] chunk = data;
+        audioWriter.execute(() -> {
+            try {
+                synchronized (RealtimeVoicePlugin.this) {
+                    if (pcmPlayer == null) {
+                        int min = AudioTrack.getMinBufferSize(pcmRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
+                        if (min <= 0) throw new Exception("Unsupported realtime PCM audio format");
+                        pcmPlayer = new android.media.AudioTrack.Builder().setAudioAttributes(AudioRouteHelper.attributesForRoute(outputRoute))
+                            .setAudioFormat(new AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(pcmRate).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
+                            .setBufferSizeInBytes(Math.max(min * 2, 8192)).setTransferMode(AudioTrack.MODE_STREAM).build();
+                        if (Build.VERSION.SDK_INT >= 23) {
+                            android.media.AudioTrack currentPlayer = pcmPlayer;
+                            AudioDeviceInfo preferred = AudioRouteHelper.findPreferredDevice(getContext(), outputRoute);
+                            if (preferred != null && !currentPlayer.setPreferredDevice(preferred)) emit("route", new JSObject().put("route", outputRoute).put("warning", "AudioTrack could not bind the selected output; Android may use its default route"));
+                        }
+                        pcmPlayer.play();
+                    }
+                    if (pcmPlayer != null) pcmPlayer.write(chunk, 0, chunk.length, AudioTrack.WRITE_BLOCKING);
+                }
+            } catch (Exception e) { emitError("Realtime audio playback failed: " + safeMessage(e)); }
+        });
+    }
+    private void stopPcmPlayer() { synchronized (this) { try { if (pcmPlayer != null) { pcmPlayer.pause(); pcmPlayer.flush(); pcmPlayer.release(); } } catch (Exception ignored) {} pcmPlayer = null; } }
+    private void sendDataChannel(String message) throws Exception { DataChannel dc = dataChannel; if (dc == null || dc.state() != DataChannel.State.OPEN) throw new Exception("Realtime data channel is not connected"); dc.send(new DataChannel.Buffer(java.nio.ByteBuffer.wrap(message.getBytes(StandardCharsets.UTF_8)), false)); }
+    private void fail(String message) { starting = false; connected = false; pendingToolCalls.clear(); try { if (socket != null) socket.close(1000, "session error"); } catch (Exception ignored) {} socket = null; try { if (peer != null) peer.close(); } catch (Exception ignored) {} peer = null; try { if (dataChannel != null) dataChannel.close(); } catch (Exception ignored) {} dataChannel = null; try { if (localAudioTrack != null) localAudioTrack.dispose(); } catch (Exception ignored) {} localAudioTrack = null; try { if (localAudioSource != null) localAudioSource.dispose(); } catch (Exception ignored) {} localAudioSource = null; try { if (factory != null) factory.dispose(); } catch (Exception ignored) {} factory = null; try { if (audioDeviceModule != null) audioDeviceModule.release(); } catch (Exception ignored) {} audioDeviceModule = null; stopPcmPlayer(); AudioRouteHelper.restore(getContext()); emitError(message); emit("status", new JSObject().put("state", "error").put("provider", provider)); }
+    private void emitError(String message) { emit("error", new JSObject().put("provider", provider).put("message", message)); }
+    private void emit(String type, JSObject data) { data.put("type", type); notifyListeners("event", data); }
+    private static String normalizeProvider(String p) { if (p == null) return ""; p = p.trim().toLowerCase(Locale.US); return p.equals("openai") || p.equals("xai") ? p : ""; }
+    private String readApiKey(String p) {
+        if (p.isEmpty()) return null;
+        try {
+            String packed = storedCredential(p);
+            if (packed == null) return null;
+            String[] parts = packed.split(":", 2); Cipher c = Cipher.getInstance("AES/GCM/NoPadding"); c.init(Cipher.DECRYPT_MODE, getOrCreateKeystoreKey(), new GCMParameterSpec(128, Base64.decode(parts[0], Base64.DEFAULT)));
+            return new String(c.doFinal(Base64.decode(parts[1], Base64.DEFAULT)), StandardCharsets.UTF_8);
+        } catch (Exception e) { return null; }
+    }
+    private SecretKey getOrCreateKeystoreKey() throws Exception {
+        KeyStore ks = KeyStore.getInstance("AndroidKeyStore"); ks.load(null); if (ks.containsAlias(KEY_ALIAS)) return (SecretKey) ks.getKey(KEY_ALIAS, null);
+        KeyGenerator kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+        kg.init(new KeyGenParameterSpec.Builder(KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT).setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).setRandomizedEncryptionRequired(true).build()); return kg.generateKey();
+    }
+    private static String encode(String s) { try { return URLEncoder.encode(s, "UTF-8"); } catch (Exception e) { return "grok-voice-latest"; } }
+    private static String safeMessage(Throwable t) { String m = t == null ? null : t.getMessage(); return m == null ? "unknown error" : m; }
+    private static byte[] resamplePcm(byte[] in, int sourceRate, int targetRate) {
+        if (sourceRate <= 0 || sourceRate == targetRate) return in;
+        int srcSamples = in.length / 2;
+        if (srcSamples == 0) return new byte[0];
+        int outSamples = Math.max(1, (int) Math.round(srcSamples * (double) targetRate / sourceRate)); byte[] out = new byte[outSamples * 2];
+        for (int i = 0; i < outSamples; i++) { double pos = i * sourceRate / (double) targetRate; int a = Math.min(srcSamples - 1, (int) pos), b = Math.min(srcSamples - 1, a + 1); double f = pos - a;
+            int av = (short) ((in[a * 2] & 255) | (in[a * 2 + 1] << 8)), bv = (short) ((in[b * 2] & 255) | (in[b * 2 + 1] << 8)); int v = (int) Math.round(av + (bv - av) * f); out[i * 2] = (byte) v; out[i * 2 + 1] = (byte) (v >> 8); }
+        return out;
+    }
+    @Override protected void handleOnDestroy() { stopInternal(); worker.shutdownNow(); audioWriter.shutdownNow(); super.handleOnDestroy(); }
+}

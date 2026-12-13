@@ -184,6 +184,7 @@ public final class AudioRouteHelper {
                 return ROUTE_WIRED;
             case AudioDeviceInfo.TYPE_BLUETOOTH_SCO:
             case AudioDeviceInfo.TYPE_BLUETOOTH_A2DP:
+            case AudioDeviceInfo.TYPE_BLE_SPEAKER:
             case AudioDeviceInfo.TYPE_BLE_HEADSET:
             case AudioDeviceInfo.TYPE_HEARING_AID:
                 return ROUTE_BLUETOOTH;
@@ -201,6 +202,7 @@ public final class AudioRouteHelper {
             case AudioDeviceInfo.TYPE_WIRED_HEADPHONES: return "wired_headphones";
             case AudioDeviceInfo.TYPE_BLUETOOTH_SCO: return "bluetooth_sco";
             case AudioDeviceInfo.TYPE_BLUETOOTH_A2DP: return "bluetooth_a2dp";
+            case AudioDeviceInfo.TYPE_BLE_SPEAKER: return "ble_speaker";
             case AudioDeviceInfo.TYPE_USB_DEVICE: return "usb_device";
             case AudioDeviceInfo.TYPE_USB_HEADSET: return "usb_headset";
             case AudioDeviceInfo.TYPE_HDMI: return "hdmi";
@@ -335,19 +337,24 @@ public final class AudioRouteHelper {
                 // it to the handset. MediaPlayer gets the A2DP preferred device
                 // below, while TTS uses matching media audio attributes.
                 AudioDeviceInfo a2dp = findDevice(am, AudioDeviceInfo.TYPE_BLUETOOTH_A2DP);
-                AudioDeviceInfo ble = findDevice(am, AudioDeviceInfo.TYPE_BLE_HEADSET, AudioDeviceInfo.TYPE_HEARING_AID);
+                AudioDeviceInfo ble = findDevice(am, AudioDeviceInfo.TYPE_BLE_HEADSET, AudioDeviceInfo.TYPE_BLE_SPEAKER, AudioDeviceInfo.TYPE_HEARING_AID);
                 AudioDeviceInfo sco = findDevice(am, AudioDeviceInfo.TYPE_BLUETOOTH_SCO);
-                if (a2dp != null) {
-                    am.setMode(AudioManager.MODE_NORMAL);
+                AudioDeviceInfo classic = a2dp != null ? a2dp : sco;
+                if (Build.VERSION.SDK_INT >= 31) {
+                    AudioDeviceInfo commDevice = ble != null ? ble : sco;
+                    if (commDevice == null && a2dp != null) commDevice = a2dp;
+                    if (commDevice != null && am.setCommunicationDevice(commDevice)) {
+                        lastApplied = r;
+                        return r;
+                    }
+                }
+                if (classic != null) {
+                    am.setMode(a2dp != null ? AudioManager.MODE_NORMAL : AudioManager.MODE_IN_COMMUNICATION);
                     lastApplied = r;
                     return r;
                 }
                 am.setMode(AudioManager.MODE_IN_COMMUNICATION);
                 boolean ok = false;
-                if (Build.VERSION.SDK_INT >= 31) {
-                    AudioDeviceInfo dev = ble != null ? ble : sco;
-                    if (dev != null && am.setCommunicationDevice(dev)) ok = true;
-                }
                 if (!ok && sco != null) {
                     try {
                         am.startBluetoothSco();
@@ -431,6 +438,7 @@ public final class AudioRouteHelper {
                     AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
                     AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
                     AudioDeviceInfo.TYPE_BLE_HEADSET,
+                    AudioDeviceInfo.TYPE_BLE_SPEAKER,
                     AudioDeviceInfo.TYPE_HEARING_AID);
         }
         return null;
