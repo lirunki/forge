@@ -5,6 +5,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
+const { webcrypto } = require('node:crypto');
 
 const html = fs.readFileSync('www/index.html', 'utf8');
 const start = html.indexOf('    function standaloneRuntimeBootstrap(config) {');
@@ -63,6 +64,12 @@ test('ForgeChat hosted runtime implements server TTS and file staging', () => {
   assert.match(videoLingo, /engine:"local"/);
   assert.match(videoLingo, /av&&av\.bridge==="backend-agent"/);
   assert.match(videoLingo, /F\.termux\.writeFile\(upload\)/);
+  assert.match(videoLingo, /function pickBrowserFile\(opts\)/);
+  assert.match(videoLingo, /function pick\(\)\{try\{var pickOptions=/, 'browser picker invocation stays synchronous in the click handler');
+  assert.match(videoLingo, /if\(!F\|\|!F\.files\|\|typeof F\.files\.pick!=="function"\)\{var f=await pickBrowserFile\(pickOptions\)/, 'browser input fallback works when the host bridge or files picker is missing');
+  assert.match(videoLingo, /if\(hostedMode\(\)\)/);
+  assert.match(videoLingo, /file:file,inline:false/);
+  assert.match(videoLingo, /browser file chooser and uploads the selected file in verified resumable chunks/);
   assert.match(videoLingo, /The backend-agent command or upload was not approved/);
   assert.doesNotMatch(videoLingo, /picked=\{name:inputName/, 'retain browser File so processing can be retried after cancel');
   assert.doesNotMatch(videoLingo, /loadTtsVoices\(\);getFfmpegReady\(\)/, 'ffmpeg agent command must not run during app startup');
@@ -392,21 +399,25 @@ async function exerciseStandaloneChat(selectedKeys, expectedKey, expectPrompt) {
 
 async function exerciseForgeChatServerRuntime() {
   const generated = api.buildStandaloneRuntimeSource(app, Object.assign({},providerData,{selectedProvider:'xai'}), [{id:'openai',key:'DO-NOT-SHIP'}], {mode:'forgechat',apiBase:'/forgechat'});
+  assert.match(generated,/serverResumableUpload/);
+  assert.match(generated,/X-Forge-Chunk-Sha256/);
   const persisted = new Map();
   const calls = [];
+  let currentUploadSize=0;
   let streamStarted;
   const streamStartedPromise = new Promise(resolve=>{streamStarted=resolve;});
   const agentDialogs=[];
   let nativeConfirmCalls=0;
+  const nativeForgeHost={termux:{isAvailable:async()=>({available:false,installed:false})}};
   let context;
   function fakeElement(tag){return {tag,style:{},attributes:{},children:[],setAttribute(key,value){this.attributes[key]=value;},appendChild(child){this.children.push(child);child.parentNode=this;return child;},focus(){}};}
   const fakeBody={children:[],appendChild(node){this.children.push(node);node.parentNode=this;if(node.attributes&&node.attributes['aria-modal']==='true'){const panel=node.children[0],buttons=panel.children[2].children;agentDialogs.push({title:panel.children[0].textContent,message:panel.children[1].textContent});const approved=context.window.nextAgentApproval!==false;context.window.nextAgentApproval=undefined;buttons[approved?1:0].onclick();}},removeChild(node){const index=this.children.indexOf(node);if(index>=0)this.children.splice(index,1);node.parentNode=null;}};
   context = {
-    window:{location:{origin:'https://forge.example.test',protocol:'https:',pathname:'/forgechat/apps/demo',href:'https://forge.example.test/forgechat/apps/demo'},confirm(){nativeConfirmCalls++;return true;}},
+    window:{ForgeHost:nativeForgeHost,forge:nativeForgeHost,location:{origin:'https://forge.example.test',protocol:'https:',pathname:'/forgechat/apps/demo',href:'https://forge.example.test/forgechat/apps/demo'},confirm(){nativeConfirmCalls++;return true;}},
 
     navigator:{},
     document:{readyState:'complete',body:fakeBody,getElementById(){return null;},createElement(tag){return fakeElement(tag);}},
-    URL, TextDecoder, AbortController, Blob, btoa, atob,
+    URL, TextDecoder, AbortController, Blob, btoa, atob, crypto:webcrypto,
     localStorage:{getItem(key){return persisted.has(key)?JSON.stringify(persisted.get(key)):null;},setItem(key,value){persisted.set(key,JSON.parse(value));},removeItem(key){persisted.delete(key);}},
     fetch:async function(url,init){
       calls.push({url:String(url),init:init});
@@ -428,11 +439,18 @@ async function exerciseForgeChatServerRuntime() {
       if(String(url).endsWith('/api/v1/agent/exec'))return {ok:true,status:200,json:async()=>({ok:true,stdout:'agent result',exitCode:0,id:'job-1'})};
       if(String(url).includes('/api/v1/agent/files?path='))return {ok:true,status:200,blob:async()=>new Blob(['agent file'],{type:'text/plain'})};
       if(String(url).includes('/api/v1/agent/files?destination='))return {ok:true,status:200,json:async()=>({ok:true,path:'fs/out.txt',bytes:5,sha256:'abc'})};
+      if(String(url).endsWith('/api/v1/agent/uploads')){currentUploadSize=JSON.parse(init.body).size;return {ok:true,status:200,json:async()=>({ok:true,uploadId:'0123456789abcdef0123456789abcdef',offset:0,size:currentUploadSize})};}
+          if(String(url).endsWith('/api/v1/agent/uploads/0123456789abcdef0123456789abcdef')){
+        if(init.method==='PUT')return {ok:true,status:200,json:async()=>({ok:true,offset:currentUploadSize,size:currentUploadSize})};
+        return {ok:true,status:200,json:async()=>({ok:true,uploadId:'0123456789abcdef0123456789abcdef',offset:0,size:currentUploadSize})};
+      }
+      if(String(url).endsWith('/api/v1/agent/uploads/0123456789abcdef0123456789abcdef/complete'))return {ok:true,status:200,json:async()=>({ok:true,path:'videolingo_test/input.mp4',bytes:browserVideo.size,sha256:'verified'})};
       throw new Error('unexpected endpoint');
     },
     console,
   };
   vm.runInNewContext(generated,context);
+  assert.notEqual(context.window.ForgeHost,nativeForgeHost,'ForgeChat runtime must override a pre-existing native ForgeHost bridge');
   const available=await context.window.ForgeHost.ai.isAvailable();
   assert.equal(available.available,true);
   assert.equal(available.providers[0].needsKey,false);
@@ -522,9 +540,12 @@ async function exerciseForgeChatServerRuntime() {
   const browserVideo=new Blob(['video bytes'],{type:'video/mp4'});
   const videoUpload=await context.window.ForgeHost.termux.writeFile({destination:'videolingo_test/input.mp4',file:browserVideo,mime:'video/mp4',overwrite:true});
   assert.equal(videoUpload.bridge,'backend-agent');
-  const browserUploadCall=calls.find(call=>call.url.includes('destination=videolingo_test'));
-  assert.equal(browserUploadCall.init.method,'PUT');
-  assert.equal(browserUploadCall.init.body,browserVideo,'browser File/Blob is streamed directly without base64 duplication');
+  const browserUploadCall=calls.find(call=>call.url.endsWith('/api/v1/agent/uploads/0123456789abcdef0123456789abcdef')&&call.init.headers&&call.init.headers['X-Forge-Upload-Offset']!==undefined&&call.init.body.size===browserVideo.size);
+  assert.ok(browserUploadCall);
+  assert.equal(browserUploadCall.init.body.size,browserVideo.size,'browser File/Blob is sent as a small chunk without base64 duplication');
+  assert.equal(browserUploadCall.init.headers['X-Forge-Upload-Offset'],'0');
+  assert.match(browserUploadCall.init.headers['X-Forge-Chunk-Sha256'],/^[a-f0-9]{64}$/);
+  assert.ok(calls.some(call=>call.url.endsWith('/api/v1/agent/uploads/0123456789abcdef0123456789abcdef/complete')));
   const voices=await context.window.ForgeHost.tts.getVoices();
   assert.equal(voices.voices[0].id,'eve');
   assert.deepEqual(voices.options.map(option=>option.value),['eve']);
@@ -567,8 +588,7 @@ async function exerciseForgeChatServerRuntime() {
   assert.equal(spoken.mime,'audio/mpeg');
   assert.equal(spoken.base64,btoa('MP3-DATA'));
   assert.equal(context.window.ForgeHost.getCapabilities && (await context.window.ForgeHost.getCapabilities()).tts,true);
-  const uploadCall=calls.find(call=>call.url.includes('/api/v1/agent/files?destination='));
-  assert.equal(uploadCall.init.method,'PUT');
+  const uploadCall=calls.find(call=>call.url.includes('/api/v1/agent/uploads/')&&call.init.method==='PUT');
   assert.equal(uploadCall.init.body instanceof Blob,true);
   assert.equal(uploadCall.init.credentials,'same-origin');
   await assert.rejects(()=>context.window.ForgeHost.ai.configure({apiKey:'forbidden'}),/managed by the ForgeChat server/);

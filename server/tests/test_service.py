@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import tempfile
 import unittest
@@ -623,6 +624,13 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             if request.url.path == "/files" and request.method == "PUT":
                 data = await request.aread()
                 return httpx.Response(200, json={"ok": True, "path": request.url.params.get("destination"), "bytes": len(data), "sha256": "test"})
+            if request.url.path == "/uploads" and request.method == "POST":
+                return httpx.Response(200, json={"ok": True, "uploadId": "0123456789abcdef0123456789abcdef", "offset": 0, "size": 7})
+            if request.url.path == "/uploads/0123456789abcdef0123456789abcdef" and request.method == "GET":
+                return httpx.Response(200, json={"ok": True, "uploadId": "0123456789abcdef0123456789abcdef", "offset": 0, "size": 7})
+            if request.url.path == "/uploads/0123456789abcdef0123456789abcdef" and request.method == "PUT":
+                data = await request.aread()
+                return httpx.Response(200, json={"ok": True, "offset": len(data), "size": 7})
             return httpx.Response(404, json={"ok": False, "errmsg": "not found"})
 
         app, _ = self.make_app(
@@ -663,6 +671,23 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((status, file_data, headers[b"content-type"]), (200, "agent file", b"text/plain"))
         status, _, uploaded = await asgi_request(app, "PUT", "/api/v1/agent/files?destination=fs%2Fnotes.txt", body=b"abc", headers={"cookie": alice_cookie, "content-type": "text/plain"})
         self.assertEqual((status, uploaded["ok"], uploaded["bytes"]), (200, True, 3))
+        chunk_hash = hashlib.sha256(b"1234567").hexdigest()
+        manifest_hash = hashlib.sha256(bytes.fromhex(chunk_hash)).hexdigest()
+        status, _, started = await asgi_request(app, "POST", "/api/v1/agent/uploads", body={"destination":"fs%2Fresumable.bin","size":7,"manifestSha256":manifest_hash,"chunks":[chunk_hash],"chunkSize":4*1024*1024,"overwrite":True,"mkdirs":True}, headers={"cookie":alice_cookie})
+        self.assertEqual(status, 200)
+        self.assertRegex(started["uploadId"], r"^[a-f0-9]{32}$")
+        status, _, upload_state = await asgi_request(app, "GET", "/api/v1/agent/uploads/"+started["uploadId"], headers={"cookie":alice_cookie})
+        self.assertEqual(status, 200)
+        self.assertEqual(upload_state["offset"], 0)
+        status, _, chunk_result = await asgi_request(app, "PUT", "/api/v1/agent/uploads/"+started["uploadId"], body=b"1234567", headers={"cookie":alice_cookie,"content-type":"application/octet-stream","content-length":"7","x-forge-upload-offset":"0","x-forge-chunk-sha256":chunk_hash})
+        self.assertEqual(status, 200)
+        self.assertEqual(chunk_result["offset"],7)
+        status, _, _ = await asgi_request(app, "PUT", "/api/v1/agent/uploads/"+started["uploadId"], body=b"1234567", headers={"cookie":alice_cookie,"content-type":"application/octet-stream","content-length":"7","x-forge-upload-offset":"7","x-forge-chunk-sha256":chunk_hash})
+        self.assertEqual(status, 409)
+        status, _, _ = await asgi_request(app, "PUT", "/api/v1/agent/uploads/not-an-id", body=b"x", headers={"cookie":alice_cookie,"content-type":"application/octet-stream","content-length":"1","x-forge-upload-offset":"0","x-forge-chunk-sha256":"a"*64})
+        self.assertEqual(status, 400)
+        status, _, _ = await asgi_request(app, "GET", "/api/v1/agent/uploads/0123456789abcdef0123456789abcdef")
+        self.assertEqual(status, 401)
 
         status, _, _ = await asgi_request(app, "PUT", "/api/v1/admin/users/alice/agent-access", body={"allowed": False}, headers={"cookie": owner_cookie})
         self.assertEqual(status, 200)

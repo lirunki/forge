@@ -19122,15 +19122,16 @@ Permission & safety UX:
 `;
 
     const TINY_MODEL_PROMPT = `You are Forge. Build a complete mobile-first single-file HTML mini-app.
-Return ONLY valid JSON, with no Markdown or explanation:
+In single-shot mode, return ONLY valid JSON, with no Markdown or explanation:
 {"title":"Short name","summary":"One sentence","message":"Short reply","html":"<!DOCTYPE html>..."}
-Rules: inline all CSS and JavaScript; no external libraries or URLs; use plain JavaScript; make it complete and usable; do not invent ForgeHost APIs; use ForgeHost only when needed and await calls with try/catch; escape the HTML correctly inside JSON. Keep the app simple. Before returning, verify every referenced function exists and the HTML is complete.`;
+In workspace-loop mode, follow the explicitly provided Tiny loop protocol and call finish; do not return JSON yourself.
+Rules: inline all CSS and JavaScript; no external libraries or URLs; use plain JavaScript; make it complete and usable; do not invent ForgeHost APIs; use ForgeHost only when needed and await calls with try/catch; escape the HTML correctly inside JSON. Keep the app simple. Before finishing, verify every referenced function exists and the HTML is complete.`;
     let tinyPromptMdCache = null;
     async function getTinyPromptMd() {
       if (tinyPromptMdCache == null) {
         let txt = null;
         try { const r = await fetch('TINY_PROMPT.md', { cache: 'no-store' }); if (r && r.ok) txt = await r.text(); } catch (_) {}
-        tinyPromptMdCache = txt && txt.length > 100 ? txt : 'Return only valid JSON with title, summary, message, and complete html. Build one simple standalone HTML app with inline CSS and JavaScript. Do not use workspace tools. Check functions, quotes, braces, and JSON escaping before returning.';
+        tinyPromptMdCache = txt && txt.length > 100 ? txt : 'In single-shot mode, return only valid JSON with title, summary, message, and complete html. In workspace-loop mode, follow the Tiny loop protocol and call finish instead. Build one simple standalone HTML app with inline CSS and JavaScript. Check functions, quotes, braces, and JSON escaping before finishing.';
       }
       return tinyPromptMdCache;
     }
@@ -21122,6 +21123,9 @@ Forge mini-app skill:\n` + OFFLINE_SKILL_PROMPT,
     async function liteRtTextCall(messages, streamId, onDelta, signal, tools) {
       const request = liteRtPromptFromMessages(messages);
       const catalog = await LiteRtLmBridge.getCatalog();
+      if (tools?.length && !catalog.models?.find(item => item.id === catalog.activeModelId)?.toolCallingSupported) {
+        throw new Error('The selected Offline model is not verified for tool calling; choose a model with tool-calling support or turn off the builder loop.');
+      }
       if (!catalog.activeModelId) throw new Error('Select or download an Offline model in AI settings first.');
       const model = (catalog.models || []).find(item => item.id === catalog.activeModelId);
       if (!model) throw new Error('The selected Offline model is missing from the verified catalog.');
@@ -24676,14 +24680,23 @@ confirmSideEffects=${s.confirmSideEffects}: if true, confirm() before risk confi
       }
       // Keep offline output single-shot while allowing users to choose its prompt profile.
       const offlineBuilderMode = false;
-      const offlineProfileId = localOffline ? offlineModelProfileId((await LiteRtLmBridge.getCatalog())?.activeModelId) : '';
+      const offlineCatalog = localOffline ? await LiteRtLmBridge.getCatalog() : null;
+      const offlineProfileId = localOffline ? offlineModelProfileId(offlineCatalog?.activeModelId) : '';
       const promptProfile = getEffectiveForgePromptProfile(activeProviderId, el.model?.value);
       let system = localOffline && promptProfile === 'offline' ? offlineModelSystemPrompt(offlineProfileId) : systemPromptForProfile(promptProfile);
       if (promptProfile === 'tiny') {
         system += '\n\nTINY SINGLE-SHOT PROMPT:\n' + await getTinyPromptMd();
         if (offlineBuilderMode || isAgenticLoopEnabled()) system += '\n\nTINY LOOP OPTION: Call read_tiny_loop for workspace builds. Forge will provide TINY_LOOP.md and only fs_read, fs_write, and finish; use the workspace and finish with the complete app.';
       }
-      if (localOffline) system += '\n\nOFFLINE BUILD CONSTRAINTS: Keep implementation compact enough to fit the selected output-token setting and available context. For an ordinary request, build one working mini-app; for an edit, preserve the existing app and modify only requested behavior. Do not choose the multi-step workspace workflow.';
+      const offlineTinyToolsAvailable = localOffline && promptProfile === 'tiny' && isAgenticLoopEnabled()
+        && !!offlineCatalog?.models?.find(item => item.id === offlineCatalog.activeModelId)?.toolCallingSupported;
+      if (localOffline) system += '\n\nOFFLINE BUILD CONSTRAINTS: Keep implementation compact enough to fit the selected output-token setting and available context. For an ordinary request, build one working mini-app; for an edit, preserve the existing app and modify only requested behavior.'
+        + (offlineTinyToolsAvailable ? '' : ' Do not choose the multi-step workspace workflow.');
+      if (localOffline && promptProfile === 'tiny' && isAgenticLoopEnabled()) {
+        system += offlineTinyToolsAvailable
+          ? '\n\nTINY WORKSPACE LOOP MODE: Forge is offering the Tiny workspace tools. This mode overrides the single-shot JSON-only reply instructions above: call read_tiny_loop first, then build using only fs_read, fs_write, and finish. Do not return JSON or app code in prose; call finish to deliver the app.'
+          : '\n\nTINY LOOP UNAVAILABLE: The selected local model is not verified for tool calling. Use the single-shot JSON output contract; do not attempt workspace tools.';
+      }
       genLog('info', 'prompt profile · ' + promptProfile);
 
       // Car-compatible mode (for AAForge / Android Auto)
@@ -24764,7 +24777,7 @@ confirmSideEffects=${s.confirmSideEffects}: if true, confirm() before risk confi
       // the loop — run_program is a workspace tool). Round 1 offers read_loop_md;
       // if the model never calls it, round-1 content flows into the classic path.
       let raw = null;
-      if (!localOffline && (promptProfile === 'tiny' ? isAgenticLoopEnabled() : (isAgenticLoopEnabled() || isCodeModeEnabled())) && raw == null) {
+      if ((offlineTinyToolsAvailable || (!localOffline && (promptProfile === 'tiny' ? isAgenticLoopEnabled() : (isAgenticLoopEnabled() || isCodeModeEnabled())))) && raw == null) {
         const built = await runBuilderLoop({
           msgs, signal: abortController.signal, wantCar, status,
           workspaceSeed: currentApp?.html || null,

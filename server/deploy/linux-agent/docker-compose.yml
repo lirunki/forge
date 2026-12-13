@@ -3,7 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: forgechat-linux-agent:1.0.3
+    image: forgechat-linux-agent:1.0.4
     container_name: forgechat-linux-agent
     restart: unless-stopped
     init: true

@@ -111,6 +111,81 @@ class LinuxAgentTests(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertIn("under the agent", json.loads(body)["errmsg"])
 
+    def test_resumable_upload_recovers_after_interrupted_chunks_and_verifies_hash(self):
+        payload = b"x" * (4 * 1024 * 1024) + b"0123456789" * 100
+        chunks = [payload[:4 * 1024 * 1024], payload[4 * 1024 * 1024:]]
+        chunk_hashes = [hashlib.sha256(chunk).hexdigest() for chunk in chunks]
+        manifest = hashlib.sha256(b"".join(bytes.fromhex(item) for item in chunk_hashes)).hexdigest()
+        digest = hashlib.sha256(payload).hexdigest()
+        status, _, body = self.request("/uploads", method="POST", body=json.dumps({
+            "destination": "videolingo/input.mp4", "size": len(payload), "manifestSha256": manifest,
+            "chunks": chunk_hashes, "chunkSize": 4 * 1024 * 1024, "overwrite": True, "mkdirs": True,
+        }).encode(), headers={"Content-Type": "application/json"})
+        self.assertEqual(status, 200)
+        upload_id = json.loads(body)["uploadId"]
+        self.assertRegex(upload_id, r"^[a-f0-9]{32}$")
+
+        first = chunks[0]
+        status, _, body = self.request(
+            "/uploads/" + upload_id, method="PUT", body=first,
+            headers={"Content-Type": "application/octet-stream", "X-Forge-Upload-Offset": "0", "X-Forge-Chunk-Sha256": hashlib.sha256(first).hexdigest()},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["offset"], len(first))
+
+        status, _, state = self.request("/uploads/" + upload_id)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(state)["offset"], len(first))
+
+        # The client can recover a lost acknowledgement by querying durable offset.
+        status, _, recovered = self.request("/uploads/" + upload_id)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(recovered)["offset"], len(first))
+
+        second = chunks[1]
+        status, _, body = self.request(
+            "/uploads/" + upload_id, method="PUT", body=second,
+            headers={"Content-Type": "application/octet-stream", "X-Forge-Upload-Offset": str(len(first)), "X-Forge-Chunk-Sha256": chunk_hashes[1]},
+        )
+        self.assertEqual(status, 200)
+        status, _, body = self.request("/uploads/" + upload_id + "/complete", method="POST", body=b"{}", headers={"Content-Type": "application/json"})
+        self.assertEqual(status, 200)
+        result = json.loads(body)
+        self.assertEqual(result["sha256"], digest)
+        self.assertEqual((linux_agent.FSROOT / "videolingo/input.mp4").read_bytes(), payload)
+        # Completion is idempotent if the browser lost the final acknowledgement.
+        status, _, repeated = self.request("/uploads/" + upload_id + "/complete", method="POST", body=b"{}", headers={"Content-Type": "application/json"})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(repeated)["sha256"], digest)
+
+    def test_resumable_upload_aborts_and_removes_staging(self):
+        payload=b"cancel me"
+        chunk_digest=hashlib.sha256(payload).hexdigest()
+        manifest=hashlib.sha256(bytes.fromhex(chunk_digest)).hexdigest()
+        status,_,body=self.request("/uploads",method="POST",body=json.dumps({"destination":"abort.bin","size":len(payload),"manifestSha256":manifest,"chunks":[chunk_digest],"chunkSize":4*1024*1024}).encode(),headers={"Content-Type":"application/json"})
+        self.assertEqual(status,200)
+        upload_id=json.loads(body)["uploadId"]
+        status,_,body=self.request("/uploads/"+upload_id,method="DELETE")
+        self.assertEqual(status,200)
+        self.assertFalse(linux_agent._upload_paths(upload_id)[0].exists())
+        self.assertFalse(linux_agent._upload_paths(upload_id)[1].exists())
+
+    def test_resumable_upload_rejects_bad_chunk_digest_without_advancing(self):
+        payload = b"verified"
+        chunk_digest = hashlib.sha256(payload).hexdigest()
+        manifest = hashlib.sha256(bytes.fromhex(chunk_digest)).hexdigest()
+        status, _, body = self.request("/uploads", method="POST", body=json.dumps({
+            "destination": "bad.bin", "size": len(payload), "manifestSha256": manifest,
+            "chunks": [chunk_digest], "chunkSize": 4 * 1024 * 1024,
+        }).encode(), headers={"Content-Type": "application/json"})
+        upload_id = json.loads(body)["uploadId"]
+        status, _, _ = self.request("/uploads/" + upload_id, method="PUT", body=payload, headers={
+            "Content-Type": "application/octet-stream", "X-Forge-Upload-Offset": "0", "X-Forge-Chunk-Sha256": "0" * 64,
+        })
+        self.assertEqual(status, 400)
+        status, _, body = self.request("/uploads/" + upload_id)
+        self.assertEqual(json.loads(body)["offset"], 0)
+
     def test_job_shell_honors_controlled_path_and_prefix(self):
         job = {"script": "printf '%s' \"$PATH\"", "timeoutMs": 5000}
         status, _, body = self.request("/exec", method="POST", body=json.dumps(job).encode(), headers={"Content-Type": "application/json"})

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import html
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -19,6 +21,7 @@ from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
+from starlette.requests import ClientDisconnect
 import httpx
 
 from .access import AccessError, AccessStore
@@ -1168,6 +1171,145 @@ def create_app(
         if upstream.headers.get("content-length"):
             response_headers["Content-Length"] = upstream.headers["content-length"]
         return StreamingResponse(file_body(), status_code=upstream.status_code, headers=response_headers)
+
+    @app.post("/api/v1/agent/uploads")
+    async def backend_agent_start_upload(request: Request):
+        check_origin(request)
+        username = require_agent_access(request)
+        if agent_limiter.blocked(username):
+            raise HTTPException(status_code=429, detail="Backend agent request limit reached.")
+        agent_limiter.fail(username)
+        payload = await read_json_limited(request)
+        if not isinstance(payload.get("destination"), str) or not payload["destination"] or len(payload["destination"]) > 4096:
+            raise HTTPException(status_code=400, detail="Provide a valid upload destination.")
+        if not isinstance(payload.get("size"), int) or isinstance(payload.get("size"), bool) or payload["size"] < 0 or payload["size"] > 512 * 1024 * 1024:
+            raise HTTPException(status_code=400, detail="Invalid upload size.")
+        if int(payload.get("chunkSize", 0)) != 4 * 1024 * 1024 or not isinstance(payload.get("chunks"), list) or len(payload["chunks"]) > 128:
+            raise HTTPException(status_code=400, detail="Invalid upload chunk manifest.")
+        if any(not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest) for digest in payload["chunks"]):
+            raise HTTPException(status_code=400, detail="Invalid upload chunk digest.")
+        manifest = hashlib.sha256(b"".join(bytes.fromhex(digest) for digest in payload["chunks"])).hexdigest()
+        if not hmac.compare_digest(manifest, str(payload.get("manifestSha256", ""))):
+            raise HTTPException(status_code=400, detail="Upload chunk manifest digest mismatch.")
+        expected_chunks = (payload["size"] + 4 * 1024 * 1024 - 1) // (4 * 1024 * 1024)
+        if len(payload["chunks"]) != expected_chunks:
+            raise HTTPException(status_code=400, detail="Upload manifest chunk count mismatch.")
+        async with agent_slots:
+            status_code, result = await call_agent_json("POST", "/uploads", payload=payload)
+        if status_code >= 400:
+            raise HTTPException(status_code=status_code, detail=str(result.get("errmsg") or "Upload session could not be created.")[:300])
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/v1/agent/uploads/{upload_id}")
+    async def backend_agent_upload_status(request: Request, upload_id: str):
+        require_agent_access(request)
+        if not re.fullmatch(r"[a-f0-9]{32}", upload_id):
+            raise HTTPException(status_code=400, detail="Invalid upload id.")
+        async with agent_slots:
+            status_code, result = await call_agent_json("GET", "/uploads/" + upload_id)
+        if status_code >= 400:
+            raise HTTPException(status_code=status_code, detail=str(result.get("errmsg") or "Upload session not found.")[:300])
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @app.put("/api/v1/agent/uploads/{upload_id}")
+    async def backend_agent_append_upload(request: Request, upload_id: str):
+        check_origin(request)
+        username = require_agent_access(request)
+        if not re.fullmatch(r"[a-f0-9]{32}", upload_id):
+            raise HTTPException(status_code=400, detail="Invalid upload id.")
+        try:
+            content_length = int(request.headers.get("content-length") or -1)
+            offset = int(request.headers.get("x-forge-upload-offset") or -1)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid upload chunk headers.") from exc
+        if content_length < 0 or content_length > 8 * 1024 * 1024 or offset < 0:
+            raise HTTPException(status_code=413, detail="Upload chunks must be at most 8 MiB and include an offset.")
+
+        async def upload_body():
+            total = 0
+            try:
+                async for chunk in request.stream():
+                    total += len(chunk)
+                    if total > 8 * 1024 * 1024:
+                        raise HTTPException(status_code=413, detail="Upload chunk exceeds 8 MiB.")
+                    yield chunk
+            except ClientDisconnect as exc:
+                raise HTTPException(status_code=499, detail="Browser disconnected during upload chunk; retry the same file to resume.") from exc
+            if total != content_length:
+                raise HTTPException(status_code=400, detail="Upload chunk length mismatch.")
+
+        chunk_digest = request.headers.get("x-forge-chunk-sha256", "").lower()
+        if not re.fullmatch(r"[a-f0-9]{64}", chunk_digest):
+            raise HTTPException(status_code=400, detail="A valid chunk SHA-256 digest is required.")
+        async def current_upload_manifest():
+            async with agent_slots:
+                code, result = await call_agent_json("GET", "/uploads/" + upload_id)
+            if code >= 400:
+                raise HTTPException(status_code=code, detail=str(result.get("errmsg") or "Upload session not found.")[:300])
+            return result
+        before = await current_upload_manifest()
+        current_offset = int(before.get("offset", -1))
+        if offset != current_offset:
+            return JSONResponse({"ok": False, "errmsg": "upload offset mismatch", "offset": current_offset}, status_code=409, headers={"Cache-Control": "no-store"})
+        if offset == current_offset:
+            try:
+                source_chunk = await request.body()
+            except ClientDisconnect as exc:
+                raise HTTPException(status_code=499, detail="Browser disconnected during upload chunk; retry the same file to resume.") from exc
+            actual_digest = hashlib.sha256(source_chunk).hexdigest()
+            if len(source_chunk) != content_length or not hmac.compare_digest(chunk_digest, actual_digest):
+                raise HTTPException(status_code=400, detail="Upload chunk length or SHA-256 mismatch.")
+            request._body = source_chunk
+        upstream_headers = {"Content-Length": str(content_length), "X-Forge-Upload-Offset": str(offset), "X-Forge-Chunk-Sha256": chunk_digest}
+        await agent_slots.acquire()
+        client = None
+        upstream = None
+        try:
+            client, upstream = await open_agent_stream("PUT", "/uploads/" + upload_id, headers=upstream_headers, content=upload_body())
+            body = await upstream.aread()
+            try:
+                result = json.loads(body.decode("utf-8")) if body else {"ok": False, "errmsg": "empty backend-agent response"}
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                result = {"ok": False, "errmsg": "invalid backend-agent response"}
+            if not isinstance(result, dict):
+                result = {"ok": False, "errmsg": "invalid backend-agent response"}
+            return JSONResponse(result, status_code=upstream.status_code, headers={"Cache-Control": "no-store"})
+        finally:
+            if upstream is not None:
+                await upstream.aclose()
+            if client is not None:
+                await client.aclose()
+            agent_slots.release()
+
+    @app.post("/api/v1/agent/uploads/{upload_id}/complete")
+    async def backend_agent_complete_upload(request: Request, upload_id: str):
+        check_origin(request)
+        username = require_agent_access(request)
+        if not re.fullmatch(r"[a-f0-9]{32}", upload_id):
+            raise HTTPException(status_code=400, detail="Invalid upload id.")
+        if agent_limiter.blocked(username):
+            raise HTTPException(status_code=429, detail="Backend agent request limit reached.")
+        agent_limiter.fail(username)
+        async with agent_slots:
+            status_code, result = await call_agent_json("POST", "/uploads/" + upload_id + "/complete", payload={})
+        if status_code >= 400:
+            return JSONResponse(result, status_code=status_code, headers={"Cache-Control": "no-store"})
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @app.delete("/api/v1/agent/uploads/{upload_id}")
+    async def backend_agent_abort_upload(request: Request, upload_id: str):
+        check_origin(request)
+        username = require_agent_access(request)
+        if not re.fullmatch(r"[a-f0-9]{32}", upload_id):
+            raise HTTPException(status_code=400, detail="Invalid upload id.")
+        if agent_limiter.blocked(username):
+            raise HTTPException(status_code=429, detail="Backend agent request limit reached.")
+        agent_limiter.fail(username)
+        async with agent_slots:
+            status_code, result = await call_agent_json("DELETE", "/uploads/" + upload_id)
+        if status_code >= 400:
+            raise HTTPException(status_code=status_code, detail=str(result.get("errmsg") or "Upload could not be aborted.")[:300])
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
     @app.put("/api/v1/agent/files")
     async def backend_agent_write_file(request: Request):

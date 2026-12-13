@@ -35,10 +35,10 @@ class LinuxAgentDeploymentTests(unittest.TestCase):
 
     def test_compose_image_tag_matches_agent_version(self):
         compose = (DEPLOY / "docker-compose.yml").read_text(encoding="utf-8")
-        self.assertIn("forgechat-linux-agent:1.0.3", compose)
+        self.assertIn("forgechat-linux-agent:1.0.4", compose)
         import importlib
         agent = importlib.import_module("forgechat.linux_agent")
-        self.assertEqual(agent.VERSION, "1.0.3")
+        self.assertEqual(agent.VERSION, "1.0.4")
 
     @unittest.skipUnless(shutil.which("bash"), "bash is required")
     def test_pkg_script_parses(self):
@@ -71,6 +71,8 @@ class LinuxAgentDeploymentTests(unittest.TestCase):
         self.assertIn("server/deploy/linux-agent/pkg", listing)
         self.assertIn("server/forgechat/linux_agent.py", listing)
         self.assertFalse(any(".env" in item or "apps/" in item for item in listing))
+        self.assertIn("1.0.4", (DEPLOY / "package.sh").read_text(encoding="utf-8"))
+        self.assertIn("1.0.4", (DEPLOY / "package.sh").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

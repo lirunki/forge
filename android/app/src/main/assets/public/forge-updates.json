@@ -1,10 +1,10 @@
 {
   "schema": 1,
-  "updatedAt": "2026-11-03T06:16:25.023151Z",
+  "updatedAt": "2026-12-13T02:07:02.330968Z",
   "channels": {
     "debug": {
-      "version": "2.7.119",
-      "versionCode": 269,
+      "version": "2.7.121",
+      "versionCode": 271,
       "url": "https://github.com/lirunki/forge/releases"
     },
     "fdroid": {

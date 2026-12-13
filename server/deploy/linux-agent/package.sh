@@ -3,7 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 SERVER_DIR="$(cd -- "$SCRIPT_DIR/../.." && pwd)"
-VERSION=1.0.3
+VERSION=1.0.4
 OUTPUT="${1:-${TMPDIR:-/tmp}/forgechat-linux-agent-${VERSION}.tar.gz}"
 OUTPUT_DIR="$(dirname -- "$OUTPUT")"
 mkdir -p -- "$OUTPUT_DIR"

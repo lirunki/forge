@@ -15,6 +15,7 @@ import mimetypes
 import os
 import re
 import selectors
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -25,7 +26,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
-VERSION = "1.0.3"
+VERSION = "1.0.4"
 HOST = os.environ.get("FORGE_AGENT_HOST", "0.0.0.0")
 PORT = int(os.environ.get("FORGE_AGENT_PORT", "8787"))
 USERNAME = os.environ.get("FORGE_AGENT_USERNAME", "")
@@ -39,6 +40,11 @@ JOB_GID = int(os.environ.get("FORGE_AGENT_JOB_GID", "10000"))
 MAX_JSON_BYTES = 1 * 1024 * 1024
 MAX_STREAM_BYTES = 512 * 1024 * 1024
 MAX_READ_BYTES = 64 * 1024 * 1024
+MAX_UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024
+UPLOAD_TTL_SECONDS = 24 * 60 * 60
+UPLOADS_DIR = WORKSPACE / ".uploads"
+UPLOAD_LOCKS: dict[str, threading.Lock] = {}
+UPLOAD_LOCKS_GUARD = threading.Lock()
 MAX_JOB_SECONDS = 1800
 MAX_OUTPUT_BYTES = 2 * 1024 * 1024
 MAX_BACKGROUND_JOBS = 32
@@ -350,6 +356,86 @@ def _chunks(handler):
             remaining -= len(block)
 
 
+def _upload_id(raw: str) -> str:
+    value = str(raw or "")
+    if not re.fullmatch(r"[a-f0-9]{32}", value):
+        raise ValueError("invalid upload id")
+    return value
+
+def _upload_lock(upload_id: str) -> threading.Lock:
+    with UPLOAD_LOCKS_GUARD:
+        return UPLOAD_LOCKS.setdefault(upload_id, threading.Lock())
+
+def _uploads_dir() -> Path:
+    return WORKSPACE / ".uploads"
+
+def _upload_paths(upload_id: str) -> tuple[Path, Path]:
+    upload_id = _upload_id(upload_id)
+    root = _uploads_dir()
+    return root / (upload_id + ".json"), root / (upload_id + ".part")
+
+def _upload_metadata(upload_id: str) -> tuple[dict, Path, Path]:
+    metadata_path, part_path = _upload_paths(upload_id)
+    metadata = json.loads(metadata_path.read_text("utf-8"))
+    return metadata, metadata_path, part_path
+
+def _confirmed_upload_offset(metadata: dict) -> int:
+    return sum(int(item["size"]) for item in metadata.get("chunks", []))
+
+def _repair_upload_part(metadata: dict, part_path: Path) -> int:
+    confirmed = _confirmed_upload_offset(metadata)
+    actual = part_path.stat().st_size if part_path.exists() else 0
+    if actual < confirmed:
+        raise ValueError("staged upload is shorter than its committed chunk manifest")
+    if actual > confirmed:
+        with part_path.open("r+b") as target:
+            target.truncate(confirmed)
+            target.flush()
+            os.fsync(target.fileno())
+    return confirmed
+
+def _write_upload_metadata(path: Path, metadata: dict) -> None:
+    temporary = path.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(metadata, separators=(",", ":")), encoding="utf-8")
+    os.replace(temporary, path)
+
+def _cleanup_stale_uploads() -> None:
+    uploads_dir = _uploads_dir()
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+    cutoff = time.time() - UPLOAD_TTL_SECONDS
+    known_ids: set[str] = set()
+    for metadata_path in uploads_dir.glob("*.json"):
+        upload_id = metadata_path.stem
+        lock = _upload_lock(upload_id)
+        if not lock.acquire(blocking=False):
+            continue
+        try:
+            try:
+                stale = metadata_path.stat().st_mtime < cutoff
+            except OSError:
+                stale = True
+            if stale:
+                metadata_path.unlink(missing_ok=True)
+                uploads_dir.joinpath(upload_id + ".part").unlink(missing_ok=True)
+            else:
+                known_ids.add(upload_id)
+        finally:
+            lock.release()
+    for part_path in uploads_dir.glob("*.part"):
+        if part_path.stem in known_ids:
+            continue
+        try:
+            if part_path.stat().st_mtime < cutoff:
+                part_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    for metadata_temp in uploads_dir.glob("*.json.tmp"):
+        try:
+            if metadata_temp.stat().st_mtime < cutoff:
+                metadata_temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "ForgeLinuxAgent/" + VERSION
@@ -382,6 +468,21 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         return False
+
+    def _read_json_body(self, max_bytes: int = MAX_JSON_BYTES) -> dict:
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError as exc:
+            raise ValueError("invalid Content-Length") from exc
+        if length <= 0 or length > max_bytes:
+            raise ValueError("missing or oversized JSON")
+        try:
+            value = json.loads(self.rfile.read(length).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError("invalid JSON") from exc
+        if not isinstance(value, dict):
+            raise ValueError("JSON must be an object")
+        return value
 
     def _read_job(self) -> dict:
         try:
@@ -433,6 +534,163 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, OSError) as exc:
             self._send_error_json(400, str(exc)[:300])
 
+    def _upload_status(self, upload_id: str) -> None:
+        upload_id = _upload_id(upload_id)
+        lock = _upload_lock(upload_id)
+        with lock:
+            try:
+                metadata, _, part_path = _upload_metadata(upload_id)
+            except (OSError, ValueError, json.JSONDecodeError):
+                self._send_error_json(404, "upload session not found")
+                return
+            metadata["offset"] = int(metadata["size"]) if metadata.get("completed") else _repair_upload_part(metadata, part_path)
+            payload = {"ok": True, "uploadId": upload_id, "offset": metadata["offset"], "size": metadata["size"], "completed": bool(metadata.get("completed")), "chunks": [item["sha256"] for item in metadata.get("chunks", [])]}
+            if metadata.get("completed") and isinstance(metadata.get("result"), dict):
+                payload["result"] = metadata["result"]
+            self._send_json(200, payload)
+
+    def _start_upload(self) -> None:
+        try:
+            payload = self._read_json_body()
+            destination = _safe_path(payload.get("destination", ""))
+            size = int(payload.get("size", -1))
+            digest = str(payload.get("manifestSha256", "")).lower()
+            declared_chunks = payload.get("chunks")
+            chunk_size = int(payload.get("chunkSize", 0))
+            overwrite = payload.get("overwrite") is True
+            mkdirs = payload.get("mkdirs") is not False
+            if size < 0 or size > MAX_STREAM_BYTES:
+                raise ValueError("file exceeds 512 MiB streaming limit")
+            existing_bytes = destination.stat().st_size if destination.is_file() and overwrite else 0
+            if shutil.disk_usage(WORKSPACE).free < size + existing_bytes + 64 * 1024 * 1024:
+                raise ValueError("not enough free agent workspace storage to stage this upload safely")
+            if not re.fullmatch(r"[a-f0-9]{64}", digest) or not isinstance(declared_chunks, list) or len(declared_chunks) > 1024:
+                raise ValueError("valid upload chunk manifest required")
+            if chunk_size != 4 * 1024 * 1024:
+                raise ValueError("unsupported upload chunk size")
+            if any(not isinstance(item, str) or not re.fullmatch(r"[a-f0-9]{64}", item) for item in declared_chunks):
+                raise ValueError("invalid upload chunk digest")
+            if not hmac.compare_digest(digest, hashlib.sha256(b"".join(bytes.fromhex(item) for item in declared_chunks)).hexdigest()):
+                raise ValueError("upload manifest digest mismatch")
+            expected_chunks = (size + chunk_size - 1) // chunk_size
+            if len(declared_chunks) != expected_chunks:
+                raise ValueError("upload manifest chunk count does not match file size")
+            _uploads_dir().mkdir(parents=True, exist_ok=True)
+            if not destination.parent.exists() and mkdirs:
+                _ensure_job_directories(destination.parent)
+            if not destination.parent.is_dir():
+                raise ValueError("destination parent is not a directory")
+            if destination.is_symlink():
+                raise ValueError("destination cannot be a symlink")
+            if destination.exists() and not overwrite:
+                self._send_error_json(409, "destination already exists")
+                return
+            upload_id = uuid.uuid4().hex
+            metadata_path, part_path = _upload_paths(upload_id)
+            part_path.touch(mode=0o600)
+            _write_upload_metadata(metadata_path, {"destination": str(destination), "size": size, "manifestSha256": digest, "declaredChunks": declared_chunks, "chunks": [], "overwrite": overwrite, "created": time.time()})
+            self._send_json(200, {"ok": True, "uploadId": upload_id, "offset": 0, "size": size})
+        except (TypeError, ValueError, OSError) as exc:
+            self._send_error_json(400, str(exc)[:300])
+
+    def _append_upload(self, upload_id: str) -> None:
+        try:
+            upload_id = _upload_id(upload_id)
+            length = int(self.headers.get("Content-Length") or -1)
+            offset = int(self.headers.get("X-Forge-Upload-Offset") or -1)
+            if length < 0 or length > MAX_UPLOAD_CHUNK_BYTES:
+                raise ValueError("upload chunk must be at most 8 MiB")
+            if offset < 0:
+                raise ValueError("upload offset required")
+            lock = _upload_lock(upload_id)
+            with lock:
+                metadata, metadata_path, part_path = _upload_metadata(upload_id)
+                current = _repair_upload_part(metadata, part_path)
+                if metadata.get("completed"):
+                    self._send_json(409, {"ok": False, "errmsg": "upload already completed", "offset": metadata["size"]})
+                    return
+                if offset != current:
+                    self._send_json(409, {"ok": False, "errmsg": "upload offset mismatch", "offset": current})
+                    return
+                if current + length > metadata["size"]:
+                    raise ValueError("upload exceeds declared file size")
+                expected_digest = str(self.headers.get("X-Forge-Chunk-Sha256") or "").lower()
+                if not re.fullmatch(r"[a-f0-9]{64}", expected_digest):
+                    raise ValueError("valid chunk SHA-256 digest required")
+                chunk = bytearray()
+                remaining = length
+                while remaining:
+                    block = self.rfile.read(min(65536, remaining))
+                    if not block:
+                        raise ValueError("unexpected end of upload chunk")
+                    chunk.extend(block)
+                    remaining -= len(block)
+                chunk_index = offset // (4 * 1024 * 1024)
+                declared_chunks = metadata.get("declaredChunks", [])
+                if offset % (4 * 1024 * 1024) or chunk_index >= len(declared_chunks):
+                    raise ValueError("upload chunk offset does not align with manifest")
+                if length != min(4 * 1024 * 1024, int(metadata["size"]) - offset):
+                    raise ValueError("upload chunk size does not match manifest")
+                if not hmac.compare_digest(expected_digest, declared_chunks[chunk_index]) or not hmac.compare_digest(expected_digest, hashlib.sha256(chunk).hexdigest()):
+                    raise ValueError("upload chunk SHA-256 mismatch")
+                with part_path.open("ab") as target:
+                    target.write(chunk)
+                    target.flush()
+                    os.fsync(target.fileno())
+                metadata.setdefault("chunks", []).append({"sha256": expected_digest, "size": length})
+                metadata["updated"] = time.time()
+                _write_upload_metadata(metadata_path, metadata)
+                current += length
+            self._send_json(200, {"ok": True, "uploadId": upload_id, "offset": current, "size": metadata["size"]})
+        except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            self._send_error_json(400, str(exc)[:300])
+
+    def _complete_upload(self, upload_id: str) -> None:
+        try:
+            upload_id = _upload_id(upload_id)
+            lock = _upload_lock(upload_id)
+            with lock:
+                metadata, metadata_path, part_path = _upload_metadata(upload_id)
+                if metadata.get("completed"):
+                    self._send_json(200, metadata["result"])
+                    return
+                current = _repair_upload_part(metadata, part_path)
+                if current != metadata["size"]:
+                    self._send_json(409, {"ok": False, "errmsg": "upload is incomplete", "offset": current, "size": metadata["size"]})
+                    return
+                digest = hashlib.sha256()
+                chunk_hashes = metadata.get("chunks", [])
+                with part_path.open("rb") as source:
+                    for item in chunk_hashes:
+                        block = source.read(int(item["size"]))
+                        if len(block) != int(item["size"]) or not hmac.compare_digest(item["sha256"], hashlib.sha256(block).hexdigest()):
+                            raise ValueError("upload chunk data mismatch")
+                        digest.update(block)
+                    if source.read(1):
+                        raise ValueError("upload chunk manifest is incomplete")
+                manifest = hashlib.sha256(b"".join(bytes.fromhex(item["sha256"]) for item in chunk_hashes)).hexdigest()
+                if len(chunk_hashes) != len(metadata.get("declaredChunks", [])) or any(item["sha256"] != expected for item, expected in zip(chunk_hashes, metadata.get("declaredChunks", []))):
+                    raise ValueError("upload chunk manifest mismatch")
+                if not hmac.compare_digest(metadata["manifestSha256"], manifest):
+                    raise ValueError("upload chunk manifest mismatch")
+                destination = _safe_path(metadata["destination"])
+                if destination.is_symlink():
+                    raise ValueError("destination cannot be a symlink")
+                if destination.exists() and not metadata["overwrite"]:
+                    self._send_error_json(409, "destination already exists")
+                    return
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                os.chmod(part_path, 0o666)
+                os.replace(part_path, destination)
+                result = {"ok": True, "path": str(destination), "bytes": metadata["size"], "sha256": digest.hexdigest()}
+                metadata["completed"] = True
+                metadata["result"] = result
+                metadata["updated"] = time.time()
+                _write_upload_metadata(metadata_path, metadata)
+                self._send_json(200, result)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            self._send_error_json(400, str(exc)[:300])
+
     def do_GET(self):
         if not self._authorize():
             return
@@ -452,13 +710,27 @@ class Handler(BaseHTTPRequestHandler):
             })
         elif parsed.path == "/files":
             self._serve_file(query)
+        elif re.fullmatch(r"/uploads/[a-f0-9]{32}", parsed.path):
+            self._upload_status(parsed.path.rsplit("/", 1)[-1])
         else:
             self._send_error_json(404, "not found")
 
     def do_POST(self):
         if not self._authorize():
             return
-        if urlsplit(self.path).path not in {"/exec", "/run"}:
+        parsed_path = urlsplit(self.path).path
+        if parsed_path == "/uploads":
+            _cleanup_stale_uploads()
+            self._start_upload()
+            return
+        if re.fullmatch(r"/uploads/[a-f0-9]{32}/complete", parsed_path):
+            try:
+                self._read_json_body()
+                self._complete_upload(parsed_path.split("/")[2])
+            except ValueError as exc:
+                self._send_error_json(400, str(exc)[:300])
+            return
+        if parsed_path not in {"/exec", "/run"}:
             self._send_error_json(404, "not found")
             return
         try:
@@ -470,10 +742,28 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             self._send_error_json(500, "agent execution failed")
 
+    def do_DELETE(self):
+        if not self._authorize():
+            return
+        parsed = urlsplit(self.path)
+        if not re.fullmatch(r"/uploads/[a-f0-9]{32}", parsed.path):
+            self._send_error_json(404, "not found")
+            return
+        upload_id = parsed.path.rsplit("/", 1)[-1]
+        lock = _upload_lock(upload_id)
+        with lock:
+            metadata_path, part_path = _upload_paths(upload_id)
+            metadata_path.unlink(missing_ok=True)
+            part_path.unlink(missing_ok=True)
+        self._send_json(200, {"ok": True, "uploadId": upload_id, "aborted": True})
+
     def do_PUT(self):
         if not self._authorize():
             return
         parsed = urlsplit(self.path)
+        if re.fullmatch(r"/uploads/[a-f0-9]{32}", parsed.path):
+            self._append_upload(parsed.path.rsplit("/", 1)[-1])
+            return
         if parsed.path != "/files":
             self._send_error_json(404, "not found")
             return

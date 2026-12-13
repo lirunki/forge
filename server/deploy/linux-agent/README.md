@@ -113,7 +113,10 @@ host. Shell commands run in the container, not on the VM.
   requested timeout (maximum 30 minutes).
 - `/files` reads at most 64 MiB and streams uploads at most 512 MiB. Paths are
   restricted to `/workspace/fs` and `/workspace/home`; uploads are atomic and
-  do not overwrite an existing file unless requested.
+  do not overwrite an existing file unless requested. Hosted browser uploads use
+  `/uploads`: 4 MiB chunks, per-chunk SHA-256, resumable offsets, final digest
+  verification, and promotion only after a complete upload. Incomplete staging
+  files are isolated under `/workspace/.uploads` and expire after 24 hours.
 - The ForgeChat backend calls the worker over loopback HTTP with generated
   Basic Auth credentials. The worker does not have a public TLS listener; never
   change the port binding to `0.0.0.0` or forward port 8788 through Apache.
