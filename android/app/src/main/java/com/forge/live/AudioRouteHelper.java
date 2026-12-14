@@ -341,14 +341,21 @@ public final class AudioRouteHelper {
                 AudioDeviceInfo sco = findDevice(am, AudioDeviceInfo.TYPE_BLUETOOTH_SCO);
                 AudioDeviceInfo classic = a2dp != null ? a2dp : sco;
                 if (Build.VERSION.SDK_INT >= 31) {
-                    AudioDeviceInfo commDevice = ble != null ? ble : sco;
-                    if (commDevice == null && a2dp != null) commDevice = a2dp;
-                    if (commDevice != null && am.setCommunicationDevice(commDevice)) {
-                        lastApplied = r;
-                        return r;
+                    // A2DP is a media sink, not an AudioManager communication device. Selecting
+                    // it with setCommunicationDevice can defer media AudioTrack output until that
+                    // override is cleared at session stop. Use preferred-device/media routing below.
+                    AudioDeviceInfo communicationDevice = ble != null ? ble : sco;
+                    if (communicationDevice != null) {
+                        am.setMode(AudioManager.MODE_IN_COMMUNICATION);
+                        if (am.setCommunicationDevice(communicationDevice)) {
+                            lastApplied = r;
+                            return r;
+                        }
                     }
                 }
                 if (classic != null) {
+                    // Keep the system in normal media mode for A2DP. Applying a communication
+                    // mode can route media AudioTrack PCM through an inactive handset/SCO path.
                     am.setMode(a2dp != null ? AudioManager.MODE_NORMAL : AudioManager.MODE_IN_COMMUNICATION);
                     lastApplied = r;
                     return r;

@@ -28,8 +28,8 @@ android {
         applicationId "com.forge.live"
         minSdk 24
         targetSdk 36
-        versionCode 277
-        versionName "2.7.127"
+        versionCode 279
+        versionName "2.7.129"
     }
 
     // Two distribution flavors sharing one source tree:

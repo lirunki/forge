@@ -72,6 +72,19 @@ public class RealtimeVoicePlugin extends Plugin {
     private volatile boolean connected = false;
     private volatile boolean starting = false;
     private volatile boolean voiceForegroundServiceStarted = false;
+    private volatile android.media.AudioFocusRequest voiceAudioFocusRequest;
+    private volatile boolean voiceAudioFocusGranted = false;
+    private final android.media.AudioManager.OnAudioFocusChangeListener voiceAudioFocusListener = change -> {
+        android.media.AudioTrack track = pcmPlayer;
+        if (change == android.media.AudioManager.AUDIOFOCUS_GAIN) {
+            voiceAudioFocusGranted = true;
+            if (track != null) try { track.play(); } catch (Exception ignored) {}
+        } else if (change == android.media.AudioManager.AUDIOFOCUS_LOSS || change == android.media.AudioManager.AUDIOFOCUS_LOSS_TRANSIENT || change == android.media.AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
+            voiceAudioFocusGranted = false;
+            if (track != null) try { track.pause(); } catch (Exception ignored) {}
+        }
+    };
+    private volatile PluginCall pendingBluetoothStartCall;
     private volatile int pcmRate = 24000;
     private volatile int sessionPcmRate = 24000;
     private volatile String outputRoute = AudioRouteHelper.ROUTE_COMMUNICATION;
@@ -198,6 +211,27 @@ public class RealtimeVoicePlugin extends Plugin {
 
     @PluginMethod public void start(PluginCall call) {
         if (starting || connected) { call.reject("A realtime voice session is already active"); return; }
+        String requestedRoute = AudioRouteHelper.normalize(call.getString("route", AudioRouteHelper.ROUTE_COMMUNICATION));
+        if (AudioRouteHelper.ROUTE_BLUETOOTH.equals(requestedRoute) && Build.VERSION.SDK_INT >= 31 && getContext().checkSelfPermission("android.permission.BLUETOOTH_CONNECT") != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            pendingBluetoothStartCall = call;
+            requestPermissionForAlias("bluetooth", call, "bluetoothStartPermCallback");
+            return;
+        }
+        startSession(call);
+    }
+
+    @PermissionCallback
+    private void bluetoothStartPermCallback(PluginCall call) {
+        pendingBluetoothStartCall = null;
+        if (Build.VERSION.SDK_INT >= 31 && getContext().checkSelfPermission("android.permission.BLUETOOTH_CONNECT") != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            call.reject("Nearby devices permission is required to route voice to Bluetooth.");
+            return;
+        }
+        startSession(call);
+    }
+
+    private void startSession(PluginCall call) {
+        if (starting || connected) { call.reject("A realtime voice session is already active"); return; }
         String p = normalizeProvider(call.getString("provider", ""));
         String k = readApiKey(p);
         if (p.isEmpty() || k == null) { call.reject("Save an API key for the selected provider first"); return; }
@@ -218,11 +252,11 @@ public class RealtimeVoicePlugin extends Plugin {
         }
         starting = true; iceNegotiationStarted.set(false); pendingSdp = null; emit("status", new JSObject().put("state", "connecting").put("provider", p));
         outputRoute = AudioRouteHelper.normalize(call.getString("route", AudioRouteHelper.ROUTE_COMMUNICATION));
-        boolean requestBluetoothPermission = AudioRouteHelper.ROUTE_BLUETOOTH.equals(outputRoute) && Build.VERSION.SDK_INT >= 31 && getContext().checkSelfPermission("android.permission.BLUETOOTH_CONNECT") != android.content.pm.PackageManager.PERMISSION_GRANTED;
-        String routeWarning = requestBluetoothPermission ? "Nearby devices permission will be requested when Bluetooth output is selected after connecting." : null;
-        if (requestBluetoothPermission) outputRoute = AudioRouteHelper.ROUTE_COMMUNICATION;
         String appliedRoute = AudioRouteHelper.apply(getContext(), outputRoute);
-        emit("route", new JSObject().put("route", outputRoute).put("applied", appliedRoute).put("warning", routeWarning == null ? AudioRouteHelper.getLastError() : routeWarning));
+        requestVoiceAudioFocus();
+        String routeWarning = AudioRouteHelper.getLastError();
+        if (AudioRouteHelper.ROUTE_BLUETOOTH.equals(outputRoute) && AudioRouteHelper.ROUTE_BLUETOOTH.equals(appliedRoute) && routeWarning == null && AudioRouteHelper.findPreferredDevice(getContext(), outputRoute) == null) routeWarning = "Bluetooth output selected, but no connected Bluetooth audio device was found.";
+        emit("route", new JSObject().put("route", outputRoute).put("applied", appliedRoute).put("warning", routeWarning == null ? "" : routeWarning));
         emit("status", new JSObject().put("state", "connecting").put("provider", p).put("transport", p.equals("openai") ? call.getString("transport", "webrtc") : "websocket"));
         if (p.equals("openai")) {
             openAiTransport = "websocket".equalsIgnoreCase(call.getString("transport", "webrtc")) ? "websocket" : "webrtc";
@@ -405,11 +439,15 @@ public class RealtimeVoicePlugin extends Plugin {
         if (raw == null || raw.trim().isEmpty()) { call.reject("route is required"); return; }
         String route = AudioRouteHelper.normalize(raw);
         if (!Arrays.asList(AudioRouteHelper.ROUTE_AUTO, AudioRouteHelper.ROUTE_DEFAULT, AudioRouteHelper.ROUTE_SPEAKER, AudioRouteHelper.ROUTE_EARPIECE, AudioRouteHelper.ROUTE_WIRED, AudioRouteHelper.ROUTE_BLUETOOTH, AudioRouteHelper.ROUTE_COMMUNICATION).contains(route)) { call.reject("Unsupported audio output route"); return; }
-        if (AudioRouteHelper.ROUTE_BLUETOOTH.equals(route) && Build.VERSION.SDK_INT >= 31 && getContext().checkSelfPermission("android.permission.BLUETOOTH_CONNECT") != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+        if (routeNeedsBluetoothPermission(route) && Build.VERSION.SDK_INT >= 31 && getContext().checkSelfPermission("android.permission.BLUETOOTH_CONNECT") != android.content.pm.PackageManager.PERMISSION_GRANTED) {
             requestPermissionForAlias("bluetooth", call, "bluetoothRoutePermCallback");
             return;
         }
         applyOutputRoute(call, route);
+    }
+
+    private static boolean routeNeedsBluetoothPermission(String route) {
+        return AudioRouteHelper.ROUTE_BLUETOOTH.equals(route);
     }
 
     @PermissionCallback
@@ -426,16 +464,9 @@ public class RealtimeVoicePlugin extends Plugin {
         outputRoute = route;
         String applied = AudioRouteHelper.apply(getContext(), route);
         String trackWarning = AudioRouteHelper.getLastError();
-        if (Build.VERSION.SDK_INT >= 23) {
-            synchronized (this) {
-                if (pcmPlayer != null) {
-                    AudioDeviceInfo preferred = AudioRouteHelper.findPreferredDevice(getContext(), route);
-                    try {
-                        if (!pcmPlayer.setPreferredDevice(preferred)) trackWarning = "AudioTrack could not bind the selected output; Android may use its default route";
-                    } catch (Exception e) { trackWarning = "Could not change PCM playback device: " + safeMessage(e); }
-                }
-            }
-        }
+        stopPcmPlayer();
+        abandonVoiceAudioFocus();
+        if (connected) requestVoiceAudioFocus();
         JSObject result = AudioRouteHelper.statusObject(getContext());
         result.put("ok", true); result.put("requested", route); result.put("applied", applied);
         boolean sticky = !Boolean.FALSE.equals(call.getBoolean("sticky", true));
@@ -500,7 +531,7 @@ public class RealtimeVoicePlugin extends Plugin {
         try { if (localAudioSource != null) localAudioSource.dispose(); } catch (Exception ignored) {} localAudioSource = null;
         try { if (factory != null) factory.dispose(); } catch (Exception ignored) {} factory = null;
         try { if (audioDeviceModule != null) audioDeviceModule.release(); } catch (Exception ignored) {} audioDeviceModule = null;
-        stopPcmPlayer(); AudioRouteHelper.restore(getContext());
+        stopPcmPlayer(); abandonVoiceAudioFocus(); AudioRouteHelper.restore(getContext());
         if (voiceForegroundServiceStarted) { RealtimeVoiceForegroundService.stop(getContext()); voiceForegroundServiceStarted = false; }
         emit("status", new JSObject().put("state", "disconnected").put("provider", provider).put("transport", "openai".equals(provider) ? openAiTransport : "websocket"));
     }
@@ -585,9 +616,11 @@ public class RealtimeVoicePlugin extends Plugin {
                             AudioDeviceInfo preferred = AudioRouteHelper.findPreferredDevice(getContext(), outputRoute);
                             if (preferred != null && !currentPlayer.setPreferredDevice(preferred)) emit("route", new JSObject().put("route", outputRoute).put("warning", "AudioTrack could not bind the selected output; Android may use its default route"));
                         }
+                        requestVoiceAudioFocus();
                         pcmPlayer.play();
                     }
                     if (pcmPlayer != null) {
+                        if (Build.VERSION.SDK_INT >= 26 && voiceAudioFocusRequest != null && !voiceAudioFocusGranted) return;
                         pcmPlayer.write(chunk, 0, chunk.length, AudioTrack.WRITE_BLOCKING);
                         emitPlaybackLevel(chunk);
                     }
@@ -610,6 +643,35 @@ public class RealtimeVoicePlugin extends Plugin {
         double level = Math.max(0d, Math.min(1d, rms * 3.5d));
         lastPlaybackLevel = level;
         emit("playbackLevel", new JSObject().put("provider", provider).put("transport", "websocket").put("level", level).put("speaking", level > 0.012d).put("source", "played-pcm").put("timestampMs", now));
+    }
+    private void requestVoiceAudioFocus() {
+        try {
+            android.media.AudioManager manager = (android.media.AudioManager) getContext().getSystemService(android.content.Context.AUDIO_SERVICE);
+            if (manager == null) return;
+            android.media.AudioAttributes attributes = AudioRouteHelper.attributesForRoute(outputRoute);
+            if (Build.VERSION.SDK_INT >= 26) {
+                android.media.AudioFocusRequest existing = voiceAudioFocusRequest;
+                if (existing != null) { manager.requestAudioFocus(existing); return; }
+                android.media.AudioFocusRequest request = new android.media.AudioFocusRequest.Builder(android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                    .setAudioAttributes(attributes).setOnAudioFocusChangeListener(voiceAudioFocusListener).setWillPauseWhenDucked(true).build();
+                int result = manager.requestAudioFocus(request);
+                if (result == android.media.AudioManager.AUDIOFOCUS_REQUEST_GRANTED) { voiceAudioFocusRequest = request; voiceAudioFocusGranted = true; }
+                else emit("route", new JSObject().put("route", outputRoute).put("warning", "Android did not grant audio focus for voice playback."));
+            } else {
+                int result = manager.requestAudioFocus(voiceAudioFocusListener, android.media.AudioManager.STREAM_MUSIC, android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT);
+                voiceAudioFocusGranted = result == android.media.AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+                if (result != android.media.AudioManager.AUDIOFOCUS_REQUEST_GRANTED) emit("route", new JSObject().put("route", outputRoute).put("warning", "Android did not grant audio focus for voice playback."));
+            }
+        } catch (Exception e) { emit("route", new JSObject().put("route", outputRoute).put("warning", "Could not request voice playback audio focus: " + safeMessage(e))); }
+    }
+    private void abandonVoiceAudioFocus() {
+        try {
+            android.media.AudioManager manager = (android.media.AudioManager) getContext().getSystemService(android.content.Context.AUDIO_SERVICE);
+            if (manager != null && Build.VERSION.SDK_INT >= 26 && voiceAudioFocusRequest != null) manager.abandonAudioFocusRequest(voiceAudioFocusRequest);
+            else if (manager != null && Build.VERSION.SDK_INT < 26) manager.abandonAudioFocus(voiceAudioFocusListener);
+            voiceAudioFocusRequest = null;
+            voiceAudioFocusGranted = false;
+        } catch (Exception ignored) {}
     }
     private void stopPcmPlayer() { synchronized (this) { try { if (pcmPlayer != null) { pcmPlayer.pause(); pcmPlayer.flush(); pcmPlayer.release(); } } catch (Exception ignored) {} pcmPlayer = null; } if (lastPlaybackLevel > 0d) { lastPlaybackLevel = 0d; emit("playbackLevel", new JSObject().put("provider", provider).put("level", 0).put("speaking", false).put("source", "playback-stopped")); } }
     private void sendDataChannel(String message) throws Exception { DataChannel dc = dataChannel; if (dc == null || dc.state() != DataChannel.State.OPEN) throw new Exception("Realtime data channel is not connected"); dc.send(new DataChannel.Buffer(java.nio.ByteBuffer.wrap(message.getBytes(StandardCharsets.UTF_8)), false)); }
