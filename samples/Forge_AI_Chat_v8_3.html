@@ -8,7 +8,7 @@
 <meta name="forge-minimum-version" content="2.7.129">
 <style>
 :root{--avatar-panel-height:auto}
-.voice-avatar-panel{flex:none;min-height:210px;margin:10px 12px 4px;padding:14px;display:grid;grid-template-columns:minmax(145px,1fr) minmax(190px,1fr);gap:14px;align-items:center;border:1px solid #ffffff18;border-radius:20px;background:radial-gradient(ellipse at 18% 0,#3b291e,#182235 70%);box-shadow:0 12px 35px #0003}.voice-avatar-panel[hidden]{display:none}.avatar-wrap{grid-column:1;grid-row:1;justify-self:center;width:min(100%,180px);height:190px;display:grid;place-items:center;border:1px solid #ffffff24;border-radius:24px;background:radial-gradient(ellipse at 35% 25%,#59351f88,#161c2999 75%)}.avatar-wrap svg{height:100%;width:100%;overflow:visible;filter:drop-shadow(0 5px 7px #0007)}.avatar-controls{grid-column:2;grid-row:1;display:grid;gap:9px;align-content:center;min-width:0}.avatar-state{min-height:17px;font-size:13px;font-weight:650;color:#ffe0a1}.avatar-controls label{display:grid;grid-template-columns:58px minmax(0,1fr);align-items:center;gap:8px;font-size:12px;color:#aebbd0}.avatar-controls select{width:100%;min-width:0;background:#202b3e;color:#eef3fb;border:1px solid #52637a;border-radius:12px;padding:10px 12px;font:inherit;font-size:14px}.avatar-controls button{justify-self:end;width:auto;min-width:112px;background:#e88721;color:#251306;border:0;border-radius:12px;padding:8px 14px;font:inherit;font-size:14px;font-weight:750}.avatar-controls button:disabled{opacity:.65}.voice-avatar-panel.is-listening .avatar-wrap svg{animation:avatar-float 1.8s ease-in-out infinite}.voice-avatar-panel.is-speaking .avatar-wrap svg{animation:avatar-talk .18s ease-in-out infinite alternate}.voice-avatar-panel.is-connected .avatar-state{color:#a9e2ff}@keyframes avatar-float{50%{transform:translateY(-3px)}}@keyframes avatar-talk{to{transform:translateY(-2px) scale(1.015)}}
+.voice-avatar-panel{flex:none;min-height:210px;margin:10px 12px 4px;padding:14px;display:grid;grid-template-columns:minmax(145px,1fr) minmax(190px,1fr);gap:14px;align-items:center;border:1px solid #ffffff18;border-radius:20px;background:radial-gradient(ellipse at 18% 0,#3b291e,#182235 70%);box-shadow:0 12px 35px #0003}.voice-avatar-panel[hidden]{display:none}.avatar-wrap{grid-column:1;grid-row:1;justify-self:center;width:min(100%,180px);height:190px;display:grid;place-items:center;border:1px solid #ffffff24;border-radius:24px;background:radial-gradient(ellipse at 35% 25%,#59351f88,#161c2999 75%)}.avatar-wrap svg{height:100%;width:100%;overflow:visible;filter:drop-shadow(0 5px 7px #0007)}.avatar-controls{grid-column:2;grid-row:1;display:grid;gap:9px;align-content:center;min-width:0}.avatar-state{min-height:17px;font-size:13px;font-weight:650;color:#ffe0a1}.avatar-controls label{display:grid;grid-template-columns:58px minmax(0,1fr);align-items:center;gap:8px;font-size:12px;color:#aebbd0}.avatar-controls select{width:100%;min-width:0;background:#202b3e;color:#eef3fb;border:1px solid #52637a;border-radius:12px;padding:10px 12px;font:inherit;font-size:14px}.avatar-controls button{justify-self:end;width:auto;min-width:112px;background:#e88721;color:#251306;border:0;border-radius:12px;padding:8px 14px;font:inherit;font-size:14px;font-weight:750}.avatar-controls button:disabled{opacity:.65}.voice-camera-settings{display:grid;gap:6px;margin-top:3px;padding-top:8px;border-top:1px solid #ffffff1c}.voice-camera-settings label{display:grid;grid-template-columns:58px minmax(0,1fr);align-items:center;gap:8px;font-size:11px}.voice-camera-settings input[type=checkbox]{justify-self:start;width:18px;height:18px;accent-color:#e88721}.voice-camera-settings select{padding:7px 8px;font-size:12px}.voice-camera-hint{grid-column:1/-1;margin:0;color:#aebbd0;font-size:10px;line-height:1.35}.voice-avatar-panel.is-listening .avatar-wrap svg{animation:avatar-float 1.8s ease-in-out infinite}.voice-avatar-panel.is-speaking .avatar-wrap svg{animation:avatar-talk .18s ease-in-out infinite alternate}.voice-avatar-panel.is-connected .avatar-state{color:#a9e2ff}@keyframes avatar-float{50%{transform:translateY(-3px)}}@keyframes avatar-talk{to{transform:translateY(-2px) scale(1.015)}}
 @media(max-width:380px){.voice-avatar-panel{grid-template-columns:minmax(112px,42%) minmax(0,1fr);gap:10px;padding:10px;min-height:185px}.avatar-wrap{width:100%;height:165px}.avatar-controls{gap:7px}.avatar-controls label{grid-template-columns:48px minmax(0,1fr);gap:5px}.avatar-controls select{padding:9px 8px;font-size:13px}.avatar-controls button{padding:7px 10px;font-size:13px}}
 * { box-sizing: border-box; margin: 0; padding: 0; }
 body {
@@ -516,6 +516,20 @@ body {
  <option value="auto" selected>Host streaming (built-in fallback)</option>
  <option value="sync">No token streaming</option>
  </select>
+ </div>
+ <div class="section-divider">
+ <h4>Realtime Voice Camera</h4>
+ <div class="checkbox-row">
+ <input type="checkbox" id="avatarCameraEnabled" aria-label="Enable room camera tool">
+ <label for="avatarCameraEnabled">Enable room camera tool</label>
+ </div>
+
+ <div class="form-group">
+ <label for="avatarCameraSize">Maximum image edge</label>
+ <select id="avatarCameraSize"><option value="384">384 px · smallest</option><option value="512">512 px</option><option value="768" selected>768 px · balanced</option><option value="1024">1024 px · more detail</option></select>
+ </div>
+ <p class="hint">When enabled for realtime voice, the assistant may choose either the front or back camera for each still. Android opens a visible preview with its camera indicator; no shutter tap is needed. You can cancel each capture.</p>
+ <button class="btn btn-secondary" id="avatarCameraPermission" type="button">Grant camera permission</button>
  </div>
  <div class="section-divider">
  <h4>Tools</h4>
@@ -2067,6 +2081,21 @@ body {
 
  var avatarVoiceState = { active:false, connecting:false, off:null, micOff:null, frame:0, level:0, text:'', visemeUntil:0, lastViseme:'', lastLevelAt:0 };
  var avatarTranscriptRows=Object.create(null), avatarTranscriptActive=Object.create(null), avatarTranscriptSequence=0;
+ var avatarCameraToolEnabled=false, avatarCameraMaxWidth=768;
+ async function avatarCaptureRoomImage(callId,args){
+  var h=host(),width=parseInt(document.getElementById('avatarCameraSize').value,10)||768;
+  args=args&&typeof args==='object'?args:{};
+  var facing=args.facing==='front'?'front':'back';
+  try{
+   if(!avatarCameraToolEnabled)throw new Error('Room camera tool is disabled in voice controls.');
+   var shot=await h.camera.captureStill({facing:facing,maxWidth:width,quality:60});
+   if(!shot||!shot.base64)throw new Error('Camera returned an empty image.');
+   var analysis=await h.realtimeVoice.sendImage({base64:shot.base64,mime:shot.mime||'image/jpeg',prompt:'Inspect this current camera still captured because the user asked you to look around. Describe the visible scene and important details briefly.',deferResponse:true});
+   var output={ok:true,visual_context:analysis.description||'Image captured, but visual analysis returned no description.',facing:facing,width:shot.width,height:shot.height};
+   await h.realtimeVoice.sendToolResult({callId:callId,result:JSON.stringify(output)});
+   avatarSetState('listening');
+  }catch(error){try{await h.realtimeVoice.sendToolResult({callId:callId,result:JSON.stringify({ok:false,error:error.message||String(error)})})}catch(_){}setStatus(APP_VERSION+' • Camera: '+(error.message||error));avatarSetState('listening')}
+ }
  function avatarSetState(state) {
   var panel=document.getElementById('voiceAvatarPanel'); if(!panel)return;
   panel.classList.toggle('is-listening',state==='listening'); panel.classList.toggle('is-speaking',state==='speaking'); panel.classList.toggle('is-connected',state==='listening'||state==='speaking');
@@ -2125,8 +2154,12 @@ body {
    if(!h||!h.realtimeVoice)throw new Error('Realtime voice requires Forge 2.7.123 or newer.');
    await h.realtimeVoice.useConfiguredKey({provider:provider});await h.mic.requestPermission();
    var available=await h.realtimeVoice.isAvailable();if(!available.available)throw new Error('Realtime voice requires the native Forge app.');
+   avatarCameraToolEnabled=document.getElementById('avatarCameraEnabled').checked;
+   avatarCameraMaxWidth=parseInt(document.getElementById('avatarCameraSize').value,10)||768;
+   if(avatarCameraToolEnabled){var camPermission=await h.camera.requestPermission('camera');if(!camPermission||!camPermission.granted)throw new Error('Grant Camera permission before starting voice with the room-camera tool enabled.')}
    var voiceTools=[],voiceRisk=toolSettings.riskMax||'safe',voiceToolNames=Array.isArray(toolSettings.enabledTools)?toolSettings.enabledTools.slice():DEFAULT_TOOL_NAMES.slice(),voiceInstructions='You are a helpful voice assistant. Keep responses concise and conversational. Use tools only when useful and avoid sensitive or destructive actions.';
    if(toolSettings.enabled&&voiceToolNames.length){try{var listedTools=await h.tools.list({riskMax:voiceRisk,names:voiceToolNames});voiceTools=(listedTools.tools||[]).filter(function(t){return t&&t.function&&t.function.name}).map(function(t){return{type:'function',name:t.function.name,description:t.function.description||'',parameters:t.function.parameters||{type:'object',properties:{}}}})}catch(e){voiceTools=[]}}
+   if(avatarCameraToolEnabled){voiceTools.push({type:'function',name:'capture_room_image',description:'Capture one current still using either the front or back camera. Choose front for the user/selfie view, back to inspect the room or surroundings. A visible Android preview opens and captures automatically without a shutter tap; wait for the result before describing the image.',parameters:{type:'object',properties:{facing:{type:'string',enum:['front','back'],description:'Choose front for the user-facing view or back to inspect the room/surroundings.'},reason:{type:'string',description:'Briefly say why visual context is useful'}},required:['facing']}});voiceInstructions+=' The optional capture_room_image tool is enabled. Choose front or back camera for each call: use back for the room/surroundings, or front for the user-facing view. Call the tool when visual context helps and wait for visual_context before narrating.'}
    if(voiceTools.length)voiceInstructions+=' You have '+voiceTools.length+' Forge tools selected in this app\'s tool settings. Use the relevant tool for requests it can perform; do not call tools outside the supplied list.';
    avatarVoiceState.off=h.on('realtimeVoice.event',async function(d){
     if(!d)return;
@@ -2138,6 +2171,7 @@ body {
      }else if(d.state==='error'||d.state==='disconnected')stopAvatarVoice();else if(d.state==='listening')avatarSetState('listening');
     }else if(d.type==='playbackLevel'||(d.type==='audio'&&d.direction==='output'))avatarOnPlayback(d);
     else if(d.type==='transcript')avatarOnTranscript(d);
+    else if(d.type==='tool_call'&&d.name==='capture_room_image'&&d.callId){var cameraArgs={};try{cameraArgs=JSON.parse(d.arguments||'{}')||{}}catch(_){}await avatarCaptureRoomImage(d.callId,cameraArgs)}
     else if(d.type==='tool_call'&&d.name&&d.callId){try{var toolArgs=JSON.parse(d.arguments||'{}');if(!toolArgs||typeof toolArgs!=='object'||Array.isArray(toolArgs))toolArgs={};var toolResult=await h.tools.run({name:d.name,args:toolArgs,riskMax:voiceRisk});await h.realtimeVoice.sendToolResult({callId:d.callId,result:JSON.stringify(toolResult)})}catch(toolError){try{await h.realtimeVoice.sendToolResult({callId:d.callId,result:JSON.stringify({error:toolError.message||String(toolError)})})}catch(sendError){setStatus('Voice tool result error: '+(sendError.message||sendError))}}}
     else if(d.type==='event'&&d.event&&d.event.type==='response.done'){avatarVoiceState.text='';avatarSetState('listening')}
     else if(d.type==='error')setStatus('Voice error: '+(d.message||'provider error'))
@@ -2182,6 +2216,10 @@ body {
  setStatus(APP_VERSION + ' • Ready');
  }
 
+ var savedAvatarCamera=host();if(savedAvatarCamera&&savedAvatarCamera.state){savedAvatarCamera.state.get('voiceAvatarRoomCamera').then(function(saved){if(saved&&typeof saved==='object'){document.getElementById('avatarCameraEnabled').checked=!!saved.enabled;document.getElementById('avatarCameraSize').value=String([384,512,768,1024].includes(Number(saved.maxWidth))?Number(saved.maxWidth):768)}}).catch(function(){})}
+ document.getElementById('avatarCameraEnabled').addEventListener('change',async function(){var enabled=this.checked;if(enabled){try{var h=host(),permission=await h.camera.requestPermission('camera');if(!permission||!permission.granted)throw new Error('Camera permission was not granted')}catch(e){this.checked=false;toast(e.message||String(e),true);return}}var h2=host();if(h2&&h2.state)h2.state.set('voiceAvatarRoomCamera',{enabled:enabled,maxWidth:parseInt(document.getElementById('avatarCameraSize').value,10)||768}).catch(function(){})});
+ document.getElementById('avatarCameraPermission').addEventListener('click',async function(){try{var h=host(),permission=await h.camera.requestPermission('camera');if(!permission||!permission.granted)throw new Error('Camera permission was not granted');document.getElementById('avatarCameraEnabled').checked=true;document.getElementById('avatarCameraEnabled').dispatchEvent(new Event('change'));toast('Room camera enabled')}catch(e){toast(e.message||String(e),true)}});
+ document.getElementById('avatarCameraSize').addEventListener('change',function(){var h=host();if(h&&h.state)h.state.set('voiceAvatarRoomCamera',{enabled:document.getElementById('avatarCameraEnabled').checked,maxWidth:parseInt(this.value,10)||768}).catch(function(){})});
  document.getElementById('avatarVoiceProvider').addEventListener('change',loadAvatarVoiceChoices);
  document.getElementById('avatarVoiceRoute').addEventListener('change',async function(){if(!avatarVoiceState.active)return;var h=host();try{var r=await h.realtimeVoice.setOutputRoute({route:this.value,sticky:true});if(r&&r.warning)setStatus('Voice route warning: '+r.warning);else setStatus(APP_VERSION+' • Output: '+this.options[this.selectedIndex].text)}catch(e){setStatus('Voice route error: '+(e.message||e))}});
  document.getElementById('avatarVoiceToggle').addEventListener('click',function(){if(avatarVoiceState.active||avatarVoiceState.connecting)stopAvatarVoice();else startAvatarVoice()});

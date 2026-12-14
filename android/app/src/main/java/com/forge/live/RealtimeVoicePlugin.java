@@ -91,6 +91,9 @@ public class RealtimeVoicePlugin extends Plugin {
     private volatile String openAiTransport = "webrtc";
     private volatile String sessionInstructions = "";
     private volatile JSONArray sessionTools = new JSONArray();
+    private volatile boolean cameraToolEnabled = false;
+    private volatile String cameraToolFacing = "back";
+    private volatile int cameraToolMaxWidth = 768;
     private volatile String lastAudioItemId = "";
     private volatile int lastAudioContentIndex = 0;
     private volatile long lastPlaybackBaseFrames = 0L;
@@ -238,7 +241,25 @@ public class RealtimeVoicePlugin extends Plugin {
         provider = p; voice = call.getString("voice", p.equals("xai") ? "eve" : "marin");
         sessionInstructions = call.getString("instructions", "You are a helpful voice assistant. Keep responses conversational and concise.");
         sessionTools = call.getArray("tools", new com.getcapacitor.JSArray());
+        cameraToolEnabled = call.getBoolean("cameraToolEnabled", false);
+        cameraToolFacing = "back"; // Per-call facing is chosen by the voice client and passed to camera.captureStill.
+        cameraToolMaxWidth = Math.max(128, Math.min(1280, call.getInt("cameraMaxWidth", 768)));
+        if (cameraToolEnabled && getContext().checkSelfPermission("android.permission.CAMERA") != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            call.reject("Enable the room camera tool only after granting Forge camera permission in Kitchen Sink settings.");
+            return;
+        }
         model = call.getString("model", p.equals("xai") ? "grok-voice-latest" : "gpt-realtime-2.1");
+        if (cameraToolEnabled) {
+            try {
+                sessionTools.put(new JSONObject().put("type", "function").put("name", "capture_room_image")
+                    .put("description", "Capture one still from either the front or back camera. Choose front for the user/selfie view or back to inspect the room. The client uses the requested facing, opens a visible preview and captures automatically; wait for a tool result before describing the image.")
+                    .put("parameters", new JSONObject().put("type", "object")
+                        .put("properties", new JSONObject()
+                            .put("facing", new JSONObject().put("type", "string").put("enum", new org.json.JSONArray().put("front").put("back")).put("description", "Choose front for user-facing view or back for room/surroundings"))
+                            .put("reason", new JSONObject().put("type", "string").put("description", "Brief reason this image is useful")))
+                        .put("required", new org.json.JSONArray().put("facing"))));
+            } catch (Exception e) { call.reject("Could not configure the optional camera tool", e); return; }
+        }
         String instructions = sessionInstructions;
         JSONArray tools = sessionTools;
         try {
@@ -504,6 +525,106 @@ public class RealtimeVoicePlugin extends Plugin {
             else sendDataChannel(item.toString());
             call.resolve(new JSObject().put("sent", true));
         } catch (Exception e) { call.reject("Could not send text: " + safeMessage(e), e); }
+    }
+
+    /**
+     * Sends a still image during a voice session. OpenAI Realtime accepts image input directly;
+     * xAI Realtime does not document image input, so analyze it with xAI Responses then inject
+     * the resulting visual context into the active speech-to-speech conversation.
+     */
+    @PluginMethod public void sendImage(PluginCall call) {
+        String b64 = call.getString("base64", "");
+        String mime = call.getString("mime", "image/jpeg");
+        String prompt = call.getString("prompt", "Describe the important visible details in this image briefly.");
+        boolean deferResponse = call.getBoolean("deferResponse", false);
+        if (b64 == null || b64.trim().isEmpty()) { call.reject("Image data is empty"); return; }
+        if (!"image/jpeg".equals(mime) && !"image/png".equals(mime) && !"image/webp".equals(mime)) { call.reject("Image must be JPEG, PNG, or WebP"); return; }
+        if (b64.length() > 4_000_000) { call.reject("Image is too large for realtime voice context"); return; }
+        boolean socketTransport = socket != null && connected && ("xai".equals(provider) || ("openai".equals(provider) && "websocket".equals(openAiTransport)));
+        boolean openAiWebRtc = "openai".equals(provider) && connected && dataChannel != null && dataChannel.state() == DataChannel.State.OPEN;
+        if (!socketTransport && !openAiWebRtc) { call.reject("A connected realtime voice session is required"); return; }
+        final String clean = b64.replaceAll("\\s+", "").replaceFirst("^data:[^;]+;base64,", "");
+        if (clean.isEmpty()) { call.reject("Image data is empty"); return; }
+        final String dataUrl = "data:" + mime + ";base64," + clean;
+        final String requestedPrompt = prompt.trim().isEmpty() ? "Describe the important visible details in this image briefly." : prompt.trim();
+        if ("xai".equals(provider)) {
+            worker.execute(() -> analyzeXaiImageAndInject(call, dataUrl, requestedPrompt, deferResponse));
+            return;
+        }
+        try {
+            JSONObject content = new JSONObject().put("type", "input_image").put("image_url", dataUrl);
+            JSONObject item = new JSONObject().put("type", "conversation.item.create")
+                .put("item", new JSONObject().put("type", "message").put("role", "user")
+                    .put("content", new JSONArray().put(new JSONObject().put("type", "input_text").put("text", requestedPrompt)).put(content)));
+            if (socketTransport) {
+                if (!socket.send(item.toString())) throw new Exception("Realtime socket rejected the image event");
+                if (!deferResponse && !socket.send(new JSONObject().put("type", "response.create").toString())) throw new Exception("Realtime socket rejected response.create");
+            } else {
+                sendDataChannel(item.toString());
+                if (!deferResponse) sendDataChannel(new JSONObject().put("type", "response.create").toString());
+            }
+            call.resolve(new JSObject().put("sent", true).put("provider", "openai").put("transport", socketTransport ? "websocket" : "webrtc").put("mime", mime).put("imageBytes", clean.length() * 3L / 4L));
+        } catch (Exception e) { call.reject("Could not send image to OpenAI Realtime: " + safeMessage(e), e); }
+    }
+
+    private void analyzeXaiImageAndInject(PluginCall call, String dataUrl, String prompt, boolean deferResponse) {
+        try {
+            String key = readApiKey("xai");
+            if (key == null || key.isEmpty()) throw new Exception("No xAI API key is configured for image understanding");
+            JSONArray content = new JSONArray()
+                .put(new JSONObject().put("type", "input_image").put("image_url", dataUrl))
+                .put(new JSONObject().put("type", "input_text").put("text", prompt));
+            JSONObject body = new JSONObject().put("model", "grok-4.7")
+                .put("input", new JSONArray().put(new JSONObject().put("role", "user").put("content", content)));
+            Request request = new Request.Builder().url("https://api.x.ai/v1/responses")
+                .header("Authorization", "Bearer " + key)
+                .post(RequestBody.create(MediaType.parse("application/json; charset=utf-8"), body.toString())).build();
+            String visionText;
+            try (Response response = http.newCall(request).execute()) {
+                String raw = response.body() == null ? "" : response.body().string();
+                if (!response.isSuccessful()) throw new Exception("xAI image analysis failed (HTTP " + response.code() + "): " + providerError(raw));
+                visionText = extractResponsesText(new JSONObject(raw));
+            }
+            if (visionText.trim().isEmpty()) throw new Exception("xAI image analysis returned no description");
+            WebSocket activeSocket = socket;
+            if (!connected || activeSocket == null || !"xai".equals(provider)) throw new Exception("xAI voice session ended before image analysis completed");
+            if (deferResponse) {
+                call.resolve(new JSObject().put("sent", true).put("provider", "xai").put("transport", "responses-tool-result").put("imageBytes", dataUrl.length() * 3L / 4L).put("description", visionText));
+                return;
+            }
+            String message = "Visual context from an image the user shared: " + visionText + "\n\nRespond naturally to the user's request using this visual context.";
+            JSONObject item = new JSONObject().put("type", "conversation.item.create")
+                .put("item", new JSONObject().put("type", "message").put("role", "user")
+                    .put("content", new JSONArray().put(new JSONObject().put("type", "input_text").put("text", message))));
+            if (!activeSocket.send(item.toString()) || !activeSocket.send(new JSONObject().put("type", "response.create").toString())) throw new Exception("Could not deliver xAI image description to the voice session");
+            call.resolve(new JSObject().put("sent", true).put("provider", "xai").put("transport", "responses-to-realtime-text").put("imageBytes", dataUrl.length() * 3L / 4L).put("description", visionText));
+        } catch (Exception e) { call.reject("Could not use image with xAI voice: " + safeMessage(e), e); }
+    }
+
+    private static String extractResponsesText(JSONObject response) {
+        String direct = response.optString("output_text", "");
+        if (!direct.isEmpty()) return direct;
+        StringBuilder text = new StringBuilder();
+        JSONArray output = response.optJSONArray("output");
+        if (output == null) return "";
+        for (int i = 0; i < output.length(); i++) {
+            JSONObject item = output.optJSONObject(i);
+            JSONArray parts = item == null ? null : item.optJSONArray("content");
+            if (parts == null) continue;
+            for (int j = 0; j < parts.length(); j++) {
+                JSONObject part = parts.optJSONObject(j);
+                if (part != null && ("output_text".equals(part.optString("type")) || "text".equals(part.optString("type")))) {
+                    if (text.length() > 0) text.append("\n");
+                    text.append(part.optString("text", ""));
+                }
+            }
+        }
+        return text.toString();
+    }
+
+    private static String providerError(String raw) {
+        try { JSONObject error = new JSONObject(raw).optJSONObject("error"); if (error != null) return error.optString("message", "request rejected"); } catch (Exception ignored) {}
+        return "request rejected";
     }
 
     @PluginMethod public void sendToolResult(PluginCall call) {

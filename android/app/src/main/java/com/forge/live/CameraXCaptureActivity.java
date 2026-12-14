@@ -36,6 +36,7 @@ public class CameraXCaptureActivity extends AppCompatActivity {
     public static final String EXTRA_FACING = "facing";
     public static final String EXTRA_PATH = "path";
     public static final String EXTRA_ERROR = "error";
+    public static final String EXTRA_AUTO_CAPTURE = "auto_capture";
     private static final int REQ_CAMERA = 4401;
 
     private PreviewView previewView;
@@ -84,6 +85,13 @@ public class CameraXCaptureActivity extends AppCompatActivity {
                 takePhoto();
             }
         });
+
+        if (getIntent() != null && getIntent().getBooleanExtra(EXTRA_AUTO_CAPTURE, false)) {
+            btnShutter.setVisibility(View.GONE);
+            btnFlip.setVisibility(View.GONE);
+            btnCancel.setText("Cancel capture");
+            setStatus("Voice requested a photo · capturing automatically…");
+        }
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
                 != PackageManager.PERMISSION_GRANTED) {
@@ -154,6 +162,9 @@ public class CameraXCaptureActivity extends AppCompatActivity {
                 cameraProvider.bindToLifecycle(this, selector, preview, imageCapture);
             }
             setStatus(useFront ? "Front camera" : "Back camera");
+            if (getIntent() != null && getIntent().getBooleanExtra(EXTRA_AUTO_CAPTURE, false)) {
+                previewView.postDelayed(() -> takePhoto(), 700L);
+            }
         } catch (Exception e) {
             Log.e(TAG, "bindCamera failed", e);
             failAndFinish("Cannot open camera: " + e.getMessage());

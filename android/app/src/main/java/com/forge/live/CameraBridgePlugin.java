@@ -205,6 +205,44 @@ public class CameraBridgePlugin extends Plugin {
         }
     }
 
+    /** Captures a single still without a shutter action. The CameraX activity remains visible. */
+    @PluginMethod
+    public void captureStill(PluginCall call) {
+        if (!deviceHasCamera()) { call.reject("No camera on this device"); return; }
+        if (!hasCameraPermission()) { call.reject("CAMERA permission not granted. Request camera permission in settings first."); return; }
+        pendingQuality = clamp(call.getInt("quality", 60), 1, 100);
+        pendingMaxWidth = clamp(call.getInt("maxWidth", 768).intValue(), 64, 2048);
+        String facing = "front".equalsIgnoreCase(call.getString("facing", "back")) ? "front" : "back";
+        pendingCaptureFile = null;
+        try {
+            Intent intent = new Intent(getContext(), CameraXCaptureActivity.class);
+            intent.putExtra(CameraXCaptureActivity.EXTRA_FACING, facing);
+            intent.putExtra(CameraXCaptureActivity.EXTRA_AUTO_CAPTURE, true);
+            startActivityForResult(call, intent, "autoCaptureResult");
+        } catch (Exception e) {
+            call.reject("Automatic still capture could not open the visible camera: " + e.getMessage(), e);
+        }
+    }
+
+    @ActivityCallback
+    private void autoCaptureResult(PluginCall call, ActivityResult result) {
+        if (call == null) return;
+        try {
+            Intent data = result == null ? null : result.getData();
+            if (result == null || result.getResultCode() != -1) {
+                String error = data == null ? null : data.getStringExtra(CameraXCaptureActivity.EXTRA_ERROR);
+                call.reject(error == null || error.isEmpty() ? "Automatic camera capture cancelled" : error);
+                return;
+            }
+            String path = data == null ? null : data.getStringExtra(CameraXCaptureActivity.EXTRA_PATH);
+            if (path == null || path.isEmpty()) { call.reject("Automatic camera capture returned no image path"); return; }
+            File file = new File(path);
+            if (!file.exists() || file.length() < 32) { call.reject("Automatic camera capture file is empty"); return; }
+            pendingCaptureFile = file;
+            resolveFromFile(call, file);
+        } catch (Exception e) { call.reject("Automatic camera capture failed: " + e.getMessage(), e); }
+    }
+
     @ActivityCallback
     private void captureResult(PluginCall call, ActivityResult result) {
         if (call == null) return;

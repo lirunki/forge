@@ -9843,42 +9843,102 @@ termux-reload-settings</div>
  }) : [];
 }
 const LIB_HTML_DIR = 'forge_library_apps';
+const LIB_HTML_DB = 'forge_library_html_v1';
 const libraryHtmlCache = new Map();
+let libraryHtmlDbPromise = null;
 let libraryNativeMigration = null;
+let libraryPersistQueue = Promise.resolve();
+function libraryHtmlDb() {
+ if (Capacitor.isNativePlatform()) return Promise.reject(new Error('IndexedDB library store is browser-only'));
+ if (!window.indexedDB) return Promise.reject(new Error('IndexedDB unavailable; cannot safely store mini-app HTML outside localStorage'));
+ if (!libraryHtmlDbPromise) libraryHtmlDbPromise = new Promise((resolve, reject) => {
+  const request = window.indexedDB.open(LIB_HTML_DB, 1);
+  request.onupgradeneeded = () => { const db = request.result; if (!db.objectStoreNames.contains('apps')) db.createObjectStore('apps'); };
+  request.onsuccess = () => resolve(request.result);
+  request.onerror = () => reject(request.error || new Error('Could not open mini-app storage'));
+ });
+ return libraryHtmlDbPromise;
+}
+async function writeLibraryHtml(ref, html) {
+ if (Capacitor.isNativePlatform()) {
+  await Filesystem.writeFile({ path: ref, data: html, directory: Directory.Data, encoding: Encoding.UTF8, recursive: true });
+  return;
+ }
+ const db = await libraryHtmlDb();
+ await new Promise((resolve, reject) => { const tx = db.transaction('apps', 'readwrite'); tx.objectStore('apps').put(html, ref); tx.oncomplete = resolve; tx.onerror = () => reject(tx.error || new Error('Could not save mini-app HTML')); tx.onabort = () => reject(tx.error || new Error('Mini-app HTML save was aborted')); });
+}
+async function readLibraryHtml(ref) {
+ if (Capacitor.isNativePlatform()) {
+  const result = await Filesystem.readFile({ path: ref, directory: Directory.Data, encoding: Encoding.UTF8 });
+  return typeof result.data === 'string' ? result.data : '';
+ }
+ const db = await libraryHtmlDb();
+ return new Promise((resolve, reject) => { const tx = db.transaction('apps', 'readonly'); const request = tx.objectStore('apps').get(ref); request.onsuccess = () => resolve(typeof request.result === 'string' ? request.result : ''); request.onerror = () => reject(request.error || new Error('Could not load mini-app HTML')); });
+}
 function libraryStoredList(list) {
  return (Array.isArray(list) ? list : []).map((app) => {
   if (app?.builtin === 'kitchen-sink' || app?.id === 'app_kitchensink') {
    const { html, ...metadata } = app;
    return { ...metadata, builtin: 'kitchen-sink' };
   }
-  const html = String(app?.html || '');
-  if (html && Capacitor.isNativePlatform()) {
-   const htmlRef = app.htmlRef || (LIB_HTML_DIR + '/' + String(app.id) + '.html');
-   libraryHtmlCache.set(htmlRef, html);
-   const { html: ignored, ...metadata } = app;
-   return { ...metadata, htmlRef };
+  if (app && typeof app === 'object') {
+   const { html, ...metadata } = app;
+   const summary = String(metadata.summary || '').slice(0, 1200);
+   if (metadata.id && (html || metadata.htmlRef)) {
+    const htmlRef = metadata.htmlRef || (LIB_HTML_DIR + '/' + String(metadata.id) + '.html');
+    if (html) libraryHtmlCache.set(htmlRef, String(html));
+    return { ...metadata, summary, htmlRef };
+   }
+   return { ...metadata, summary };
   }
   return app;
  });
 }
 async function persistLibraryNative(list) {
- if (!Capacitor.isNativePlatform()) throw new Error('Native library storage unavailable');
  const source = Array.isArray(list) ? list : [];
- // Publish compact metadata immediately so the Library tree can refresh
- // synchronously while native HTML files are written in the background.
- const stored = libraryStoredList(source);
- localStorage.setItem(LS.library, JSON.stringify(stored));
+ // Keep mini-app source out of localStorage on both Android and browser builds.
+ // Save HTML to app-private files (Android) or IndexedDB (browser) before publishing metadata.
+ const ready = [];
  for (const app of source) {
-  if (!app?.id || app.builtin === 'kitchen-sink' || app.id === 'app_kitchensink') continue;
-  const html = String(app.html || libraryHtmlCache.get(app.htmlRef) || '');
-  if (!html) continue;
+  if (!app?.id || app.builtin === 'kitchen-sink' || app.id === 'app_kitchensink') { ready.push(app); continue; }
   const htmlRef = app.htmlRef || (LIB_HTML_DIR + '/' + String(app.id) + '.html');
-  libraryHtmlCache.set(htmlRef, html);
-  await Filesystem.writeFile({ path: htmlRef, data: html, directory: Directory.Data, encoding: Encoding.UTF8, recursive: true });
+  const cachedHtml = libraryHtmlCache.get(htmlRef);
+  let html = String(app.html || cachedHtml || '');
+  // Older library rows may have a ref but not yet be loaded into the in-memory cache.
+  if (!html && app.htmlRef) {
+   try { html = await readLibraryHtml(htmlRef); }
+   catch (error) { throw new Error('Could not load saved mini-app “' + (app.title || app.id) + '”: ' + (error?.message || error)); }
+  }
+  // A metadata-only move retains its existing HTML reference without rewriting source bytes.
+  if (html) {
+   if (!app.htmlRef || cachedHtml !== html) await writeLibraryHtml(htmlRef, html);
+   libraryHtmlCache.set(htmlRef, html);
+  } else {
+   throw new Error('Mini-app HTML is missing for “' + (app.title || app.id) + '”. Re-import the HTML file.');
+  }
+  const { html: ignoredHtml, ...metadata } = app;
+  ready.push({ ...metadata, htmlRef });
+ }
+ const compact = JSON.stringify(libraryStoredList(ready));
+ const oldIndex = localStorage.getItem(LS.library);
+ try { localStorage.setItem(LS.library, compact); }
+ catch (firstError) {
+  // WebView localStorage may fail an in-place replacement when the previous
+  // inline-HTML index already fills quota. Remove that old value before retrying.
+  const minimal = ready.map(app => {
+   if (!app || app.builtin === 'kitchen-sink' || app.id === 'app_kitchensink') return app;
+   return { id:app.id, title:String(app.title || '').slice(0,120), summary:String(app.summary || '').slice(0,300), htmlRef:app.htmlRef, folderId:app.folderId || null, createdAt:app.createdAt, updatedAt:app.updatedAt, imported:!!app.imported, iconEmoji:app.iconEmoji, iconColor:app.iconColor, sampleId:app.sampleId, source:app.source, carCompatible:app.carCompatible, aaScan:app.aaScan };
+  });
+  try {
+   localStorage.removeItem(LS.library);
+   localStorage.setItem(LS.library, JSON.stringify(libraryStoredList(minimal)));
+  } catch (retryError) {
+   try { if (oldIndex != null) localStorage.setItem(LS.library, oldIndex); } catch (_) {}
+   throw new Error('Library index is full. Free storage or remove old mini-apps, then retry.');
+  }
  }
 }
 function migrateLibraryNative() {
- if (!Capacitor.isNativePlatform()) return Promise.resolve();
  if (libraryNativeMigration) return libraryNativeMigration;
  libraryNativeMigration = (async () => {
   let list = [];
@@ -9888,21 +9948,17 @@ function migrateLibraryNative() {
   if (hasInline) await persistLibraryNative(list);
   for (const app of list) {
    if (app?.htmlRef && !libraryHtmlCache.has(app.htmlRef)) {
-    try {
-     const r = await Filesystem.readFile({ path: app.htmlRef, directory: Directory.Data, encoding: Encoding.UTF8 });
-     libraryHtmlCache.set(app.htmlRef, typeof r.data === 'string' ? r.data : '');
-    } catch (_) {}
+    try { libraryHtmlCache.set(app.htmlRef, await readLibraryHtml(app.htmlRef)); }
+    catch (error) { console.warn('[Forge] saved mini-app HTML unavailable:', app.title || app.id, error); }
    }
   }
  })().catch(e => { console.warn('[Forge] library native migration failed', e); });
  return libraryNativeMigration;
 }
 function setLibrary(list) {
- if (Capacitor.isNativePlatform()) {
-  persistLibraryNative(list).catch(e => console.error('[Forge] library save failed', e));
-  return;
- }
- localStorage.setItem(LS.library, JSON.stringify(libraryStoredList(list)));
+ const snapshot = Array.isArray(list) ? list.map(app => app && ({ ...app })) : [];
+ libraryPersistQueue = libraryPersistQueue.catch(() => {}).then(() => persistLibraryNative(snapshot));
+ return libraryPersistQueue;
 }
 
 // ——— Drive / cloud folder library backup (SAF) ———
@@ -12306,6 +12362,7 @@ function setLibrary(list) {
       startSession: (opts) => call('realtimeVoice.start', opts || {}),
       sendAudio: (opts) => call('realtimeVoice.sendAudio', opts || {}),
       sendText: (opts) => call('realtimeVoice.sendText', opts || {}),
+      sendImage: (opts) => call('realtimeVoice.sendImage', opts || {}),
       sendToolResult: (opts) => call('realtimeVoice.sendToolResult', opts || {}),
       stop: () => call('realtimeVoice.stop'),
       endSession: () => call('realtimeVoice.stop'),
@@ -12343,6 +12400,7 @@ function setLibrary(list) {
       isAvailable: () => call('camera.isAvailable'),
       requestPermission: (alias) => call('camera.requestPermission', { alias: alias || 'camera' }),
       takePhoto: (opts) => call('camera.takePhoto', opts || {}),
+      captureStill: (opts) => call('camera.captureStill', opts || {}),
       pickPhoto: (opts) => call('camera.pickPhoto', opts || {}),
       cleanupTempPhotos: () => call('camera.cleanupTempPhotos'),
       cleanupTemp: () => call('camera.cleanupTempPhotos'),
@@ -18469,6 +18527,8 @@ function setLibrary(list) {
         case 'realtimeVoice.listOutputs':
         case 'realtimeVoice.sendAudio':
         case 'realtimeVoice.sendText':
+        case 'realtimeVoice.sendImage':
+        case 'realtimeVoice.captureRoomImage':
         case 'realtimeVoice.sendToolResult':
         case 'realtimeVoice.stop': {
           requireNative(method);
@@ -18495,6 +18555,7 @@ function setLibrary(list) {
           }
           if (op === 'sendAudio') return await nativeCall(RealtimeVoiceBridge, 'sendAudio', opts);
           if (op === 'sendText') return await nativeCall(RealtimeVoiceBridge, 'sendText', opts);
+          if (op === 'sendImage') return await nativeCall(RealtimeVoiceBridge, 'sendImage', opts);
           if (op === 'sendToolResult') return await nativeCall(RealtimeVoiceBridge, 'sendToolResult', opts);
           return await nativeCall(RealtimeVoiceBridge, 'stop', {});
         }
@@ -18565,6 +18626,12 @@ function setLibrary(list) {
           return await nativeCall(CameraBridge, 'isAvailable', {});
         case 'camera.requestPermission':
           return await nativeCall(CameraBridge, 'requestPermission', { alias: params.alias || 'camera' });
+        case 'camera.captureStill': {
+          const q = params.quality != null ? params.quality : 60;
+          let mw = params.maxWidth != null ? params.maxWidth : 768;
+          mw = Math.min(2048, Math.max(64, Number(mw) || 768));
+          return await nativeCall(CameraBridge, 'captureStill', { quality: q, maxWidth: mw, facing: params.facing === 'front' ? 'front' : 'back' });
+        }
         case 'camera.takePhoto': {
           const q = params.quality != null ? params.quality : 85;
           let mw = params.maxWidth != null ? params.maxWidth : 1280;
@@ -25499,7 +25566,12 @@ confirmSideEffects=${s.confirmSideEffects}: if true, confirm() before risk confi
       const newFid = target === LIB_ROOT_ID ? null : target;
       if (kind === 'app') {
         if ((app.folderId || null) === newFid) return;
-        setLibrary(getLibrary().map(a => (a.id === app.id ? { ...a, folderId: newFid } : a)));
+        try {
+          await setLibrary(getLibrary().map(a => (a.id === app.id ? { ...a, folderId: newFid } : a)));
+        } catch (error) {
+          setLibStatus('Could not move app: ' + (error?.message || error), 'err');
+          return;
+        }
       } else {
         if ((folder.parentId || null) === newFid) return;
         setFolders(getFolders().map(x => (x.id === folder.id ? { ...x, parentId: newFid } : x)));
@@ -26111,7 +26183,12 @@ confirmSideEffects=${s.confirmSideEffects}: if true, confirm() before risk confi
         imported: true,
       };
       list.push(app);
-      setLibrary(list);
+      try {
+        await setLibrary(list);
+      } catch (error) {
+        setLibStatus(t('imp.failed', { msg: error?.message || error }), 'err');
+        return null;
+      }
       try { clearDriveTombstone(app.id); } catch (_) {}
       renderLibrary();
       const hasScript = /<script[\s>]/i.test(html);
@@ -27599,6 +27676,18 @@ code{font-size:.78rem;background:#0a0a12;padding:.05rem .3rem;border-radius:6px}
   </div>
 </section>
 
+<section id="tab-voice">
+  <h2>Realtime voice · visual tools</h2>
+  <p class="hint">Optional room camera: grant Camera permission once, then allow the voice assistant to request a single still. Camera access always opens a visible CameraX preview; it auto-captures after preview starts, can be cancelled, and is never secretly run in the background. Images are resized and compressed before analysis. The camera indicator is controlled by Android.</p>
+  <label>Provider</label><select id="vp"><option value="openai">OpenAI</option><option value="xai">xAI</option></select>
+  <label>OpenAI transport (xAI always uses WebSocket)</label><select id="vtransport"><option value="websocket">WebSocket</option><option value="webrtc">WebRTC</option></select>
+  <label><input type="checkbox" id="vCameraEnabled"/> Enable assistant room-camera tool for this session (assistant may choose front or back each time)</label>
+  <label>Maximum image edge</label><select id="vCameraSize"><option value="384">384 px · smallest</option><option value="512">512 px</option><option value="768" selected>768 px · balanced</option><option value="1024">1024 px · more detail</option></select>
+  <div class="row"><button class="sec" id="vCameraPermission">Grant camera permission</button><button id="vstart">Start voice session</button><button class="sec" id="vstop">Stop</button></div>
+  <div class="row"><button class="sec" id="vSimulateCapture">Simulate capture_room_image tool call</button><button class="sec" id="vsnap">Pick + send gallery image</button></div>
+  <img id="vpic" alt="Selected test image"/>
+</section>
+
 <section id="tab-device">
   <h2>Phone · device · location</h2>
   <div class="row">
@@ -27733,7 +27822,7 @@ code{font-size:.78rem;background:#0a0a12;padding:.05rem .3rem;border-radius:6px}
   // Tabs
   const TABS = [
     ['home','Home'],['perm','Perms'],['state','State'],['ai','AI'],
-    ['media','Media'],['device','Device'],['apps','Apps'],['notify','Notify'],
+    ['media','Media'],['voice','Voice images'],['device','Device'],['apps','Apps'],['notify','Notify'],
     ['agent','Agent']
   ];
   const tabs = document.getElementById('tabs');
@@ -27832,8 +27921,16 @@ code{font-size:.78rem;background:#0a0a12;padding:.05rem .3rem;border-radius:6px}
   }); };
   document.getElementById('btnLiveStop').onclick = function(){ safe(async function(){ log(await H().ai.liveTranslate.stop(), 'ok'); }); };
   document.getElementById('btnLiveStatus').onclick = function(){ safe(async function(){ log(await H().ai.liveTranslate.status(), 'ok'); }); };
+  document.getElementById('vCameraPermission').onclick = function(){ safe(async function(){ var result=await H().camera.requestPermission('camera'); if(!result||!result.granted)throw new Error('Camera permission was not granted'); await H().state.set('kitchenSinkRoomCameraEnabled',true); log({cameraPermission:result,settingSaved:true},'ok'); }); };
+  document.getElementById('vCameraEnabled').onchange = function(){ safe(async function(){ var enabled=document.getElementById('vCameraEnabled').checked; await H().state.set('kitchenSinkRoomCameraEnabled',enabled); if(enabled){var permission=await H().camera.requestPermission('camera'); if(!permission||!permission.granted){document.getElementById('vCameraEnabled').checked=false;await H().state.set('kitchenSinkRoomCameraEnabled',false);throw new Error('Camera permission required before enabling this tool');}} log({cameraToolEnabled:enabled},'ok'); }); };
+  H().state.get('kitchenSinkRoomCameraEnabled').then(function(v){ document.getElementById('vCameraEnabled').checked=!!v; }).catch(function(){});
+  document.getElementById('vstart').onclick = function(){ safe(async function(){ var p=document.getElementById('vp').value; var cameraEnabled=document.getElementById('vCameraEnabled').checked; await H().realtimeVoice.useConfiguredKey({provider:p}); var width=parseInt(document.getElementById('vCameraSize').value,10)||768; var instructions='You are a helpful realtime voice assistant. If the optional capture_room_image tool is available, call it when visual context would help or when the user asks you to look around. Choose the back camera to inspect surroundings or the front camera for the user-facing view. The camera opens a visible preview and captures one still automatically. Wait for the actual tool result before describing visual details. Be concise and narrate what you see.'; var result=await H().realtimeVoice.start({provider:p,transport:document.getElementById('vtransport').value,voice:p==='xai'?'eve':'marin',instructions:instructions,tools:[],cameraToolEnabled:cameraEnabled,cameraMaxWidth:width}); log({started:result,provider:p,cameraToolEnabled:cameraEnabled,maxWidth:width},'ok'); }); };
+  document.getElementById('vstop').onclick = function(){ safe(async function(){ log(await H().realtimeVoice.stop(),'ok'); }); };
+  document.getElementById('vSimulateCapture').onclick = function(){ safe(async function(){ if(!document.getElementById('vCameraEnabled').checked)throw new Error('Enable the assistant room-camera tool and start a voice session first.'); var status=await H().realtimeVoice.getStatus(); if(!status.connected)throw new Error('Start a connected realtime voice session first.'); var facing='back'; var width=parseInt(document.getElementById('vCameraSize').value,10)||768; var shot=await H().camera.captureStill({facing:facing,maxWidth:width,quality:60}); if(!shot||!shot.base64)throw new Error('Camera returned an empty image'); var dataUrl=shot.dataUrl||('data:'+(shot.mime||'image/jpeg')+';base64,'+shot.base64); document.getElementById('vpic').src=dataUrl; var sent=await H().realtimeVoice.sendImage({base64:shot.base64,mime:shot.mime||'image/jpeg',prompt:'The Kitchen Sink is simulating the capture_room_image tool call. Inspect this current camera still and narrate the visible scene and important details to the user. Be concise.'}); log({simulatedTool:'capture_room_image',facing:facing,width:shot.width,height:shot.height,bytes:shot.bytes||Math.floor(shot.base64.length*3/4),sent:sent},'ok'); }); };
+  document.getElementById('vsnap').onclick = function(){ safe(async function(){ var p=document.getElementById('vp').value; var status=await H().realtimeVoice.getStatus(); if(!status.connected)throw new Error('Start realtime voice first.'); var picked=await H().camera.pickPhoto({maxWidth:768,quality:60}); var shot=window.__forgeNormalizeMediaResult?window.__forgeNormalizeMediaResult(picked):picked; if(!shot)throw new Error('No image selected.'); var dataUrl=shot.dataUrl||shot.dataURL||''; var base64=shot.base64||''; if(!base64&&dataUrl.indexOf('base64,')>=0)base64=dataUrl.split('base64,').pop(); if(!base64)throw new Error('Gallery picker returned no inline image data.'); document.getElementById('vpic').src=dataUrl||('data:'+(shot.mime||'image/jpeg')+';base64,'+base64); var sent=await H().realtimeVoice.sendImage({base64:base64,mime:shot.mime||'image/jpeg',prompt:'Describe the important visible details in this image briefly, then answer the user naturally.'}); log({sent:sent,provider:p,width:shot.width,height:shot.height,bytes:shot.bytes||Math.floor(base64.length*3/4)},'ok'); }); };
 
   try {
+    H().on('realtimeVoice.event', function(e){ if(!e)return; if(e.type==='tool_call'&&e.name==='capture_room_image'){ (async function(){ try{var args={};try{args=JSON.parse(e.arguments||'{}')||{};}catch(_){} var args={};try{args=JSON.parse(e.arguments||'{}')||{};}catch(_){} var facing=args.facing==='front'?'front':'back'; var result=await H().camera.captureStill({facing:facing,maxWidth:parseInt(document.getElementById('vCameraSize').value,10)||768,quality:60}); if(!result||!result.base64)throw new Error('Camera returned an empty image'); var response=await H().realtimeVoice.sendImage({base64:result.base64,mime:result.mime||'image/jpeg',prompt:'Describe the visible scene, objects, and important details. The user or assistant requested this visual inspection. Be concise.',deferResponse:true}); var visual=response.description||'Image captured, but visual analysis returned no description.'; var output={ok:true,visual_context:visual,facing:facing,width:result.width,height:result.height,imageBytes:result.bytes}; await H().realtimeVoice.sendToolResult({callId:e.callId,result:JSON.stringify(output)}); log({cameraTool:'capture_room_image',width:result.width,height:result.height,bytes:result.bytes,visual_context:visual},'ok'); }catch(err){try{await H().realtimeVoice.sendToolResult({callId:e.callId,result:JSON.stringify({ok:false,error:err.message||String(err)})});}catch(_){} log({cameraToolError:err.message||String(err)},'err');} })(); return; } if(e.type==='error'||e.type==='status'||e.type==='event'||e.type==='tool_call')log({realtimeVoice:e},e.type==='error'?'err':'ok'); });
     H().on('live.partialTarget', function(d){ log({ livePartial: d }, 'ok'); });
     H().on('live.finalTarget', function(d){ log({ liveFinal: d }, 'ok'); });
     H().on('live.error', function(d){ log({ liveError: d }, 'err'); });
@@ -28585,6 +28682,7 @@ code{font-size:.78rem;background:#0a0a12;padding:.05rem .3rem;border-radius:6px}
     el.btnImportLib?.addEventListener('click', async () => {
       setLibStatus(t('imp.pick'), '');
       try {
+        await migrateLibraryNative();
         // Native picker via pickFilesHost (*/* + hydrate). Narrow MIME filters hide many .html files.
         if (Capacitor.isNativePlatform()) {
           try {

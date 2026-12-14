@@ -17,9 +17,60 @@ const ks = html.slice(ksStart, ksEnd);
 let passed = 0;
 function test(name, fn) { fn(); passed++; console.log('✓ ' + name); }
 
+test('native library import and move persist app data before metadata', () => {
+  const persistStart = html.indexOf('async function persistLibraryNative(list)');
+  const persistEnd = html.indexOf('function migrateLibraryNative()', persistStart);
+  const persist = html.slice(persistStart, persistEnd);
+  assert.ok(persistStart >= 0 && persistEnd > persistStart);
+  assert.ok(persist.indexOf('await writeLibraryHtml') < persist.indexOf('localStorage.setItem(LS.library'), 'store the HTML before publishing a new library row');
+  assert.match(html, /const LIB_HTML_DB = 'forge_library_html_v1'/);
+  assert.match(html, /window\.indexedDB\.open\(LIB_HTML_DB, 1\)/);
+  assert.match(html, /return \{ \.\.\.metadata, summary, htmlRef \}/);
+  assert.match(html, /function libraryStoredList\(list\)[\s\S]*?const \{ html, \.\.\.metadata \} = app/);
+  assert.match(persist, /localStorage\.removeItem\(LS\.library\)/);
+  assert.match(persist, /oldIndex != null/);
+  assert.match(html, /function setLibrary\(list\) \{\s*const snapshot = Array\.isArray\(list\)/);
+  assert.match(html, /let libraryPersistQueue = Promise\.resolve\(\)/);
+  assert.match(html, /libraryPersistQueue = libraryPersistQueue\.catch\(\(\) => \{\}\)\.then\(\(\) => persistLibraryNative\(snapshot\)\)/);
+  assert.match(html, /function setLibrary\(list\) \{\s*const snapshot = Array\.isArray\(list\)/);
+  const fallbackStart = html.indexOf('const compact = JSON.stringify(libraryStoredList(ready))');
+  const fallbackEnd = html.indexOf('function migrateLibraryNative()', fallbackStart);
+  assert.match(html.slice(fallbackStart, fallbackEnd), /Library index is full/);
+  const moveStart = html.indexOf('async function moveItemFlow');
+  const moveEnd = html.indexOf('// Tap opens / hold opens menu', moveStart);
+  const move = html.slice(moveStart, moveEnd);
+  assert.match(move, /await setLibrary\(/);
+  assert.match(move, /Could not move app:/);
+  const importStart = html.indexOf('async function importHtmlFile');
+  const importEnd = html.indexOf('let openHtmlBusy', importStart);
+  const importFlow = html.slice(importStart, importEnd);
+  assert.match(importFlow, /await setLibrary\(list\)/);
+  assert.match(importFlow, /Could not move app|imp\.failed/);
+});
+
 test('kitchen sink has an Agent tab and section', () => {
   assert.match(ks, /\['agent','Agent'\]/);
   assert.match(ks, /<section id="tab-agent">/);
+});
+
+test('kitchen sink has gallery image input and optional automatic room camera tool', () => {
+  assert.match(ks, /\['voice','Voice images'\]/);
+  assert.match(ks, /id="tab-voice"/);
+  assert.match(ks, /camera\.pickPhoto\(\{maxWidth:768,quality:60\}\)/);
+  assert.match(ks, /realtimeVoice\.sendImage/);
+  assert.match(ks, /camera\.captureStill\(/);
+  assert.match(ks, /capture_room_image/);
+  assert.match(ks, /e\.type==='tool_call'&&e\.name==='capture_room_image'/);
+  assert.match(ks, /realtimeVoice\.sendToolResult\(\{callId:e\.callId/);
+  assert.match(ks, /Enable assistant room-camera tool for this session/);
+  assert.match(ks, /id="vSimulateCapture"/);
+  assert.match(ks, /simulatedTool:'capture_room_image'/);
+  assert.match(ks, /Simulate capture_room_image tool call/i);
+  assert.match(ks, /Grant camera permission/);
+  assert.match(ks, /kitchenSinkRoomCameraEnabled/);
+  assert.match(ks, /args\.facing==='front'\?'front':'back'/);
+  assert.match(ks, /assistant may choose front or back each time/i);
+  assert.match(ks, /useConfiguredKey\(\{provider:p\}\)/);
 });
 
 test('agent section advertises runTask, workspace, and task_run_script', () => {

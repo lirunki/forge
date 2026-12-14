@@ -33,7 +33,7 @@ test('Forge AI Chat v9 clones v8.2 and requires Forge 2.7.121', () => {
   assert.match(v9, /useConfiguredKey/);
   assert.match(v9, /realtimeVoice\.start/);
 });
-test('v8.3 voice avatar is cataloged and uses waveform plus text viseme cues', () => {
+test('v8.3 voice avatar is cataloged, renders avatar cues, and supports opt-in room camera capture', () => {
   const avatar = fs.readFileSync('samples/Forge_AI_Chat_v8_3.html', 'utf8');
   const entry = manifest.samples.find(x => x.id === 'forge-ai-chat-v8-3-avatar');
   assert.ok(entry); assert.equal(entry.file, 'Forge_AI_Chat_v8_3.html');
@@ -44,6 +44,19 @@ test('v8.3 voice avatar is cataloged and uses waveform plus text viseme cues', (
   assert.match(avatar, /id="avatarVoiceProvider"/);
   assert.match(avatar, /id="avatarVoiceVoice"/);
   assert.match(avatar, /id="avatarVoiceRoute"/);
+  assert.match(avatar, /id="avatarCameraEnabled"/);
+  assert.match(avatar, /Realtime Voice Camera/);
+  assert.match(avatar, /id="settingsModal"[\s\S]*id="avatarCameraEnabled"/);
+  assert.doesNotMatch(avatar, /id="avatarCameraFacing"/);
+  assert.match(avatar, /enum:\['front','back'\]/);
+  assert.match(avatar, /facing=args\.facing==='front'\?'front':'back'/);
+  assert.match(avatar, /id="avatarCameraSize"/);
+  assert.match(avatar, /avatarCameraPermission/);
+  assert.match(avatar, /capture_room_image/);
+  assert.match(avatar, /h\.camera\.captureStill/);
+  assert.match(avatar, /h\.realtimeVoice\.sendImage/);
+  assert.match(avatar, /h\.realtimeVoice\.sendToolResult/);
+  assert.match(avatar, /voiceAvatarRoomCamera/);
   assert.match(avatar, /avatarViseme\(/);
   assert.match(avatar, /d\.type==='playbackLevel'/);
   assert.match(avatar, /role!=='assistant'&&d\.role!=='user'/);
@@ -131,7 +144,22 @@ test('Android transport stores keys encrypted and defines provider adapters', ()
   assert.match(plugin, /AudioTrack\.WRITE_BLOCKING/);
   assert.match(plugin, /@PluginMethod public void setOutputRoute/);
   assert.match(plugin, /@PluginMethod public void listOutputs/);
+  assert.match(plugin, /@PluginMethod public void sendImage/);
+  assert.match(plugin, /capture_room_image/);
+  assert.match(plugin, /"enum"/);
+  assert.match(plugin, /"required"/);
+  assert.match(plugin, /cameraToolEnabled/);
+  assert.match(plugin, /api\.x\.ai\/v1\/responses/);
+  assert.match(plugin, /put\("model", "grok-4\.7"\)/);
+  assert.match(plugin, /responses-to-realtime-text/);
+  assert.match(plugin, /type.*input_image/);
   assert.match(plugin, /requestPermissionForAlias\("bluetooth"/);
+  const camera = fs.readFileSync('android/app/src/main/java/com/forge/live/CameraBridgePlugin.java', 'utf8');
+  const cameraActivity = fs.readFileSync('android/app/src/main/java/com/forge/live/CameraXCaptureActivity.java', 'utf8');
+  assert.match(camera, /public void captureStill/);
+  assert.match(camera, /EXTRA_AUTO_CAPTURE/);
+  assert.match(cameraActivity, /previewView\.postDelayed\(\(\) -> takePhoto\(\), 700L\)/);
+  assert.match(cameraActivity, /btnCancel\.setText\("Cancel capture"\)/);
   assert.match(plugin, /bluetoothStartPermCallback/);
   assert.match(plugin, /startSession\(call\)/);
   assert.doesNotMatch(plugin, /Nearby devices permission will be requested when Bluetooth output is selected after connecting/);
