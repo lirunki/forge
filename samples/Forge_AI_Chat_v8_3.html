@@ -75,6 +75,7 @@ body {
  margin-bottom: 4px;
 }
 .ai .stream-body { white-space: pre-wrap; word-break: break-word; }
+.voice-transcript .provider-tag{margin-bottom:4px}.voice-transcript .voice-transcript-body{white-space:pre-wrap;word-break:break-word}.voice-transcript.user{background:#26415c}.voice-transcript.assistant{background:#334155}
 .ai.streaming .stream-cursor {
  display: inline-block;
  width: 8px;
@@ -1205,10 +1206,11 @@ body {
  if (msg.role === 'assistant' && msg.tool_calls && !msg.content) return;
  var div = document.createElement('div');
  div.className = 'message ' + (msg.role === 'user' ? 'user' : 'ai');
+ if(msg._voiceTranscript){div.classList.add('voice-transcript');var voiceTag=document.createElement('div');voiceTag.className='provider-tag';voiceTag.textContent=msg.role==='user'?'You · voice':'Assistant · voice';var voiceBody=document.createElement('div');voiceBody.className='voice-transcript-body';voiceBody.textContent=msg.content||'';div.appendChild(voiceTag);div.appendChild(voiceBody);chat.appendChild(div);return}
  if (msg.role === 'assistant') {
  var tag = document.createElement('div');
  tag.className = 'provider-tag';
- tag.textContent = 'Forge AI';
+ tag.textContent = msg._voiceTranscript ? 'Assistant · voice' : 'Forge AI';
  var body = document.createElement('div');
  body.className = 'stream-body';
  div.appendChild(tag);
@@ -2064,6 +2066,7 @@ body {
 
 
  var avatarVoiceState = { active:false, connecting:false, off:null, micOff:null, frame:0, level:0, text:'', visemeUntil:0, lastViseme:'', lastLevelAt:0 };
+ var avatarTranscriptRows=Object.create(null), avatarTranscriptActive=Object.create(null), avatarTranscriptSequence=0;
  function avatarSetState(state) {
   var panel=document.getElementById('voiceAvatarPanel'); if(!panel)return;
   panel.classList.toggle('is-listening',state==='listening'); panel.classList.toggle('is-speaking',state==='speaking'); panel.classList.toggle('is-connected',state==='listening'||state==='speaking');
@@ -2098,7 +2101,20 @@ body {
  }
  function avatarFrame(){if(!avatarVoiceState.active)return;var now=Date.now();if(now-avatarVoiceState.lastLevelAt>130)avatarVoiceState.level*=.78;if(avatarVoiceState.level<.006)avatarVoiceState.level=0;avatarApplyMouth();avatarVoiceState.frame=requestAnimationFrame(avatarFrame)}
  function avatarOnPlayback(d){if(!d)return;if(d.speaking===false||d.state==='finished'){avatarVoiceState.level=0;if(avatarVoiceState.active)avatarSetState('listening');return}var n=Number(d.level);if(Number.isFinite(n)){n=Math.max(0,Math.min(1,n));avatarVoiceState.level=avatarVoiceState.level*.35+n*.65;avatarVoiceState.lastLevelAt=Date.now();if(avatarVoiceState.level>.012)avatarSetState('speaking')}}
- function avatarOnTranscript(d){if(!d||d.role!=='assistant')return;var text=d.text||d.transcript||'';if(!text)return;avatarVoiceState.text+=text;avatarVoiceState.lastViseme=avatarViseme(avatarVoiceState.text);avatarVoiceState.visemeUntil=Date.now()+180;avatarApplyMouth()}
+ function avatarOnTranscript(d){
+  if(!d||(d.role!=='assistant'&&d.role!=='user'))return;
+  var role=d.role,text=d.text||d.transcript||'',done=!!d.final,key=d.itemId?role+':'+d.itemId:(avatarTranscriptActive[role]||role+':pending-'+(++avatarTranscriptSequence));
+  if(!d.itemId&&avatarTranscriptActive[role])key=avatarTranscriptActive[role];
+  if(!text&& !done)return;
+  var row=avatarTranscriptRows[key];
+  if(!row){row=document.createElement('div');row.className='message voice-transcript '+(role==='user'?'user':'ai');var tag=document.createElement('div');tag.className='provider-tag';tag.textContent=role==='user'?'You · voice':'Assistant · voice';var body=document.createElement('div');body.className='voice-transcript-body';row.appendChild(tag);row.appendChild(body);document.getElementById('chat').appendChild(row);avatarTranscriptRows[key]=row;}
+  var body=row.querySelector('.voice-transcript-body'),base=body.getAttribute('data-text')||'';
+  if(done){if(text)base=text}else if(text){base+=text}
+  body.setAttribute('data-text',base);body.textContent=base;avatarTranscriptActive[role]=done?'':key;
+  if(done&&base&&row.getAttribute('data-saved')!=='true'){row.setAttribute('data-saved','true');conversationHistory.push({role:role,content:base,_voiceTranscript:true});saveChat()}
+  var chat=document.getElementById('chat');chat.scrollTop=chat.scrollHeight;
+  if(role==='assistant'&&text){avatarVoiceState.text=done?text:avatarVoiceState.text+text;avatarVoiceState.lastViseme=avatarViseme(avatarVoiceState.text);avatarVoiceState.visemeUntil=Date.now()+180;avatarApplyMouth()}
+ }
  async function stopAvatarVoice(){if(!avatarVoiceState.active&&!avatarVoiceState.connecting)return;var h=host();avatarVoiceState.active=false;avatarVoiceState.connecting=false;try{if(avatarVoiceState.micOff){avatarVoiceState.micOff();avatarVoiceState.micOff=null}}catch(e){}try{if(avatarVoiceState.off){avatarVoiceState.off();avatarVoiceState.off=null}}catch(e){}try{if(h&&h.mic)await h.mic.stopStream()}catch(e){}try{if(h&&h.realtimeVoice)await h.realtimeVoice.stop()}catch(e){}if(avatarVoiceState.frame)cancelAnimationFrame(avatarVoiceState.frame);avatarVoiceState.frame=0;avatarVoiceState.level=0;avatarVoiceState.text='';document.getElementById('avatarVoiceToggle').textContent='🎙 Start';document.getElementById('avatarVoiceToggle').setAttribute('aria-label','Start voice');document.getElementById('voiceAvatarPanel').classList.remove('is-listening','is-speaking','is-connected');avatarSetState('idle');setStatus(APP_VERSION+' • Voice stopped')}
  async function loadAvatarVoiceChoices(){var provider=document.getElementById('avatarVoiceProvider').value,select=document.getElementById('avatarVoiceVoice'),fallback=provider==='xai'?['eve','ara','rex','sal','leo']:['marin','cedar','alloy','ash','ballad','coral','echo','sage','shimmer','verse'];select.innerHTML='';function fill(items){select.innerHTML='';items.forEach(function(v){var o=document.createElement('option');o.value=v.id;o.textContent=v.label||v.name||v.id;select.appendChild(o)})}fill(fallback.map(function(id){return{id:id,label:id}}));var h=host();try{if(!h||!h.realtimeVoice)return;var configured=await h.realtimeVoice.hasApiKey({provider:provider});if(!configured.configured)return;var result=await h.realtimeVoice.listVoices({provider:provider}),voices=(result.voices||[]).map(function(v){return{id:v.providerId||v.id,label:v.label||v.name||v.id}});if(voices.length)fill(voices)}catch(e){}}
  async function startAvatarVoice(){

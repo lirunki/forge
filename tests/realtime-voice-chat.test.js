@@ -44,7 +44,14 @@ test('v8.3 voice avatar is cataloged and uses waveform plus text viseme cues', (
   assert.match(avatar, /id="avatarVoiceRoute"/);
   assert.match(avatar, /avatarViseme\(/);
   assert.match(avatar, /d\.type==='playbackLevel'/);
+  assert.match(avatar, /role!=='assistant'&&d\.role!=='user'/);
+  assert.match(avatar, /You · voice/);
+  assert.match(avatar, /Assistant · voice/);
+  assert.match(avatar, /voice-transcript-body/);
+  assert.match(avatar, /_voiceTranscript:true/);
+  assert.match(avatar, /saveChat\(\)/);
   assert.match(avatar, /transport:provider==='openai'\?'websocket'/);
+  assert.match(avatar, /h\.realtimeVoice\.start\(\{provider:provider,transport:provider==='openai'\?'websocket':undefined,voice:voice/);
   const scripts=[...avatar.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script\s*>/gi)].map(m=>m[1]);
   assert.ok(scripts.length); for(const code of scripts) new Function(code);
 });
@@ -87,6 +94,9 @@ test('Android transport stores keys encrypted and defines provider adapters', ()
   assert.match(plugin, /wss:\/\/api\.x\.ai\/v1\/realtime/);
   assert.match(plugin, /wss:\/\/api\.openai\.com\/v1\/realtime\?model=/);
   assert.match(plugin, /put\("type", "realtime"\).*put\("model", model\)/s);
+  assert.match(plugin, /put\("output_modalities", new JSONArray\(\)\.put\("audio"\)\)/);
+  assert.match(plugin, /put\("voice", voice\)/);
+  assert.match(plugin, /playPcm\(audio\)/);
   const openAiWs = plugin.slice(plugin.indexOf('private void startOpenAiWebSocket'), plugin.indexOf('private void startOpenAi('));
   assert.doesNotMatch(openAiWs, /OpenAI-Beta|realtime=v1/);
   assert.match(openAiWs, /GA Realtime API requires omitting obsolete beta negotiation headers/);
@@ -103,6 +113,7 @@ test('Android transport stores keys encrypted and defines provider adapters', ()
   assert.match(plugin, /session\.created/);
   assert.match(plugin, /response\.output_audio\.delta/);
   assert.match(plugin, /grok-transcribe/);
+  assert.match(plugin, /type\.contains\("transcription"\) \|\| type\.contains\("transcript"\)/);
   assert.match(plugin, /onMessage\(WebSocket webSocket, okio\.ByteString bytes\)/);
   assert.match(plugin, /normalizeRealtimeTools/);
   assert.match(plugin, /AudioTrack\.WRITE_BLOCKING/);
