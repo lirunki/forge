@@ -71,6 +71,7 @@ public class RealtimeVoicePlugin extends Plugin {
     private volatile String model = "";
     private volatile boolean connected = false;
     private volatile boolean starting = false;
+    private volatile boolean voiceForegroundServiceStarted = false;
     private volatile int pcmRate = 24000;
     private volatile int sessionPcmRate = 24000;
     private volatile String outputRoute = AudioRouteHelper.ROUTE_COMMUNICATION;
@@ -206,6 +207,15 @@ public class RealtimeVoicePlugin extends Plugin {
         model = call.getString("model", p.equals("xai") ? "grok-voice-latest" : "gpt-realtime-2.1");
         String instructions = sessionInstructions;
         JSONArray tools = sessionTools;
+        try {
+            // A microphone FGS must be started while the activity is visible; this grants Android's
+            // microphone capture policy to continue when the user backgrounds Forge during a call.
+            RealtimeVoiceForegroundService.start(getContext());
+            voiceForegroundServiceStarted = true;
+        } catch (Exception e) {
+            call.reject("Could not start the realtime voice foreground service: " + safeMessage(e), e);
+            return;
+        }
         starting = true; iceNegotiationStarted.set(false); pendingSdp = null; emit("status", new JSObject().put("state", "connecting").put("provider", p));
         outputRoute = AudioRouteHelper.normalize(call.getString("route", AudioRouteHelper.ROUTE_COMMUNICATION));
         boolean requestBluetoothPermission = AudioRouteHelper.ROUTE_BLUETOOTH.equals(outputRoute) && Build.VERSION.SDK_INT >= 31 && getContext().checkSelfPermission("android.permission.BLUETOOTH_CONNECT") != android.content.pm.PackageManager.PERMISSION_GRANTED;
@@ -491,6 +501,7 @@ public class RealtimeVoicePlugin extends Plugin {
         try { if (factory != null) factory.dispose(); } catch (Exception ignored) {} factory = null;
         try { if (audioDeviceModule != null) audioDeviceModule.release(); } catch (Exception ignored) {} audioDeviceModule = null;
         stopPcmPlayer(); AudioRouteHelper.restore(getContext());
+        if (voiceForegroundServiceStarted) { RealtimeVoiceForegroundService.stop(getContext()); voiceForegroundServiceStarted = false; }
         emit("status", new JSObject().put("state", "disconnected").put("provider", provider).put("transport", "openai".equals(provider) ? openAiTransport : "websocket"));
     }
 
@@ -602,7 +613,7 @@ public class RealtimeVoicePlugin extends Plugin {
     }
     private void stopPcmPlayer() { synchronized (this) { try { if (pcmPlayer != null) { pcmPlayer.pause(); pcmPlayer.flush(); pcmPlayer.release(); } } catch (Exception ignored) {} pcmPlayer = null; } if (lastPlaybackLevel > 0d) { lastPlaybackLevel = 0d; emit("playbackLevel", new JSObject().put("provider", provider).put("level", 0).put("speaking", false).put("source", "playback-stopped")); } }
     private void sendDataChannel(String message) throws Exception { DataChannel dc = dataChannel; if (dc == null || dc.state() != DataChannel.State.OPEN) throw new Exception("Realtime data channel is not connected"); dc.send(new DataChannel.Buffer(java.nio.ByteBuffer.wrap(message.getBytes(StandardCharsets.UTF_8)), false)); }
-    private void fail(String message) { starting = false; connected = false; pendingToolCalls.clear(); try { if (socket != null) socket.close(1000, "session error"); } catch (Exception ignored) {} socket = null; try { if (peer != null) peer.close(); } catch (Exception ignored) {} peer = null; try { if (dataChannel != null) dataChannel.close(); } catch (Exception ignored) {} dataChannel = null; try { if (localAudioTrack != null) localAudioTrack.dispose(); } catch (Exception ignored) {} localAudioTrack = null; try { if (localAudioSource != null) localAudioSource.dispose(); } catch (Exception ignored) {} localAudioSource = null; try { if (factory != null) factory.dispose(); } catch (Exception ignored) {} factory = null; try { if (audioDeviceModule != null) audioDeviceModule.release(); } catch (Exception ignored) {} audioDeviceModule = null; stopPcmPlayer(); AudioRouteHelper.restore(getContext()); emitError(message); emit("status", new JSObject().put("state", "error").put("provider", provider)); }
+    private void fail(String message) { starting = false; connected = false; if (voiceForegroundServiceStarted) { RealtimeVoiceForegroundService.stop(getContext()); voiceForegroundServiceStarted = false; } pendingToolCalls.clear(); try { if (socket != null) socket.close(1000, "session error"); } catch (Exception ignored) {} socket = null; try { if (peer != null) peer.close(); } catch (Exception ignored) {} peer = null; try { if (dataChannel != null) dataChannel.close(); } catch (Exception ignored) {} dataChannel = null; try { if (localAudioTrack != null) localAudioTrack.dispose(); } catch (Exception ignored) {} localAudioTrack = null; try { if (localAudioSource != null) localAudioSource.dispose(); } catch (Exception ignored) {} localAudioSource = null; try { if (factory != null) factory.dispose(); } catch (Exception ignored) {} factory = null; try { if (audioDeviceModule != null) audioDeviceModule.release(); } catch (Exception ignored) {} audioDeviceModule = null; stopPcmPlayer(); AudioRouteHelper.restore(getContext()); emitError(message); emit("status", new JSObject().put("state", "error").put("provider", provider)); }
     private void emitError(String message) { emit("error", new JSObject().put("provider", provider).put("message", message)); }
     private void emit(String type, JSObject data) { data.put("type", type); notifyListeners("event", data); }
     private static String normalizeProvider(String p) { if (p == null) return ""; p = p.trim().toLowerCase(Locale.US); return p.equals("openai") || p.equals("xai") ? p : ""; }

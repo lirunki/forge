@@ -8,6 +8,8 @@ const host = fs.readFileSync('www/index.html', 'utf8');
 const plugin = fs.readFileSync('android/app/src/main/java/com/forge/live/RealtimeVoicePlugin.java', 'utf8');
 const build = fs.readFileSync('android/app/build.gradle', 'utf8');
 const activity = fs.readFileSync('android/app/src/main/java/com/forge/live/MainActivity.java', 'utf8');
+const voiceService = fs.readFileSync('android/app/src/main/java/com/forge/live/RealtimeVoiceForegroundService.java', 'utf8');
+const appManifest = fs.readFileSync('android/app/src/main/AndroidManifest.xml', 'utf8');
 let passed = 0;
 function test(name, fn) { fn(); passed++; console.log('✓ ' + name); }
 test('new voice chat sample is in catalog and file set', () => {
@@ -35,8 +37,8 @@ test('v8.3 voice avatar is cataloged and uses waveform plus text viseme cues', (
   const avatar = fs.readFileSync('samples/Forge_AI_Chat_v8_3.html', 'utf8');
   const entry = manifest.samples.find(x => x.id === 'forge-ai-chat-v8-3-avatar');
   assert.ok(entry); assert.equal(entry.file, 'Forge_AI_Chat_v8_3.html');
-  assert.equal(entry.minimumForgeVersion, '2.7.125');
-  assert.match(avatar, /forge-minimum-version" content="2\.7\.125/);
+  assert.equal(entry.minimumForgeVersion, '2.7.127');
+  assert.match(avatar, /forge-minimum-version" content="2\.7\.127/);
   assert.match(avatar, /id="voiceAvatarPanel"/);
   assert.match(avatar, /id="avatarMouth"/);
   assert.match(avatar, /id="avatarVoiceProvider"/);
@@ -121,6 +123,11 @@ test('Android transport stores keys encrypted and defines provider adapters', ()
   assert.match(plugin, /type\.contains\("transcription"\) \|\| type\.contains\("transcript"\)/);
   assert.match(plugin, /onMessage\(WebSocket webSocket, okio\.ByteString bytes\)/);
   assert.match(plugin, /normalizeRealtimeTools/);
+  assert.match(plugin, /RealtimeVoiceForegroundService\.start\(getContext\(\)\)/);
+  assert.match(plugin, /RealtimeVoiceForegroundService\.stop\(getContext\(\)\)/);
+  assert.match(voiceService, /FOREGROUND_SERVICE_TYPE_MICROPHONE \| ServiceInfo\.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK/);
+  assert.match(appManifest, /FOREGROUND_SERVICE_MICROPHONE/);
+  assert.match(appManifest, /android:foregroundServiceType="microphone\|mediaPlayback"/);
   assert.match(plugin, /AudioTrack\.WRITE_BLOCKING/);
   assert.match(plugin, /@PluginMethod public void setOutputRoute/);
   assert.match(plugin, /@PluginMethod public void listOutputs/);
