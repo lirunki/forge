@@ -18456,7 +18456,7 @@ function setLibrary(list) {
         // ——— Native realtime voice ———
         case 'realtimeVoice.isAvailable':
           return Capacitor.isNativePlatform()
-            ? { available: true, native: true, providers: ['openai', 'xai'], transports: { openai: 'webrtc', xai: 'websocket' }, audioInput: 'pcm_s16le', audioOutput: true }
+            ? { available: true, native: true, providers: ['openai', 'xai'], transports: { openai: ['webrtc', 'websocket'], xai: 'websocket' }, audioInput: 'pcm_s16le', audioOutput: true }
             : { available: false, native: false, providers: [] };
         case 'realtimeVoice.getStatus':
         case 'realtimeVoice.setApiKey':

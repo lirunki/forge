@@ -31,6 +31,23 @@ test('Forge AI Chat v9 clones v8.2 and requires Forge 2.7.121', () => {
   assert.match(v9, /useConfiguredKey/);
   assert.match(v9, /realtimeVoice\.start/);
 });
+test('v8.3 voice avatar is cataloged and uses waveform plus text viseme cues', () => {
+  const avatar = fs.readFileSync('samples/Forge_AI_Chat_v8_3.html', 'utf8');
+  const entry = manifest.samples.find(x => x.id === 'forge-ai-chat-v8-3-avatar');
+  assert.ok(entry); assert.equal(entry.file, 'Forge_AI_Chat_v8_3.html');
+  assert.equal(entry.minimumForgeVersion, '2.7.125');
+  assert.match(avatar, /forge-minimum-version" content="2\.7\.125/);
+  assert.match(avatar, /id="voiceAvatarPanel"/);
+  assert.match(avatar, /id="avatarMouth"/);
+  assert.match(avatar, /id="avatarVoiceProvider"/);
+  assert.match(avatar, /id="avatarVoiceVoice"/);
+  assert.match(avatar, /id="avatarVoiceRoute"/);
+  assert.match(avatar, /avatarViseme\(/);
+  assert.match(avatar, /d\.type==='playbackLevel'/);
+  assert.match(avatar, /transport:provider==='openai'\?'websocket'/);
+  const scripts=[...avatar.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script\s*>/gi)].map(m=>m[1]);
+  assert.ok(scripts.length); for(const code of scripts) new Function(code);
+});
 test('sample retains text chat and adds voice button/provider choice', () => {
   assert.match(sample, /host\.ai\.chat\(/);
   assert.match(sample, /id="voiceProvider"/);
@@ -57,6 +74,7 @@ test('host routes native realtime voice calls and forwards typed events', () => 
   assert.match(host, /ensureRealtimeVoiceListeners/);
   assert.match(host, /case 'realtimeVoice\.setOutputRoute'/);
   assert.match(host, /case 'realtimeVoice\.useConfiguredKey'/);
+  assert.match(host, /transports: \{ openai: \['webrtc', 'websocket'\]/);
   assert.match(host, /buildAiRuntime\(providerId\)/);
   assert.match(host, /nativeCall\(RealtimeVoiceBridge, 'setConfiguredApiKey'/);
   assert.match(host, /case 'realtimeVoice\.listOutputs'/);
@@ -67,11 +85,23 @@ test('Android transport stores keys encrypted and defines provider adapters', ()
   assert.match(plugin, /AndroidKeyStore/); assert.match(plugin, /AES\/GCM\/NoPadding/);
   assert.match(plugin, /api\.openai\.com\/v1\/realtime\/calls/);
   assert.match(plugin, /wss:\/\/api\.x\.ai\/v1\/realtime/);
+  assert.match(plugin, /wss:\/\/api\.openai\.com\/v1\/realtime\?model=/);
+  assert.match(plugin, /put\("type", "realtime"\).*put\("model", model\)/s);
+  const openAiWs = plugin.slice(plugin.indexOf('private void startOpenAiWebSocket'), plugin.indexOf('private void startOpenAi('));
+  assert.doesNotMatch(openAiWs, /OpenAI-Beta|realtime=v1/);
+  assert.match(openAiWs, /GA Realtime API requires omitting obsolete beta negotiation headers/);
+  assert.match(plugin, /session\.update/);
+  assert.match(plugin, /response\.output_audio\.delta/);
+  assert.match(plugin, /input_audio_buffer\.append/);
+  assert.match(plugin, /emitPlaybackLevel\(chunk\)/);
+  assert.match(plugin, /emit\("playbackLevel"/);
+  assert.match(plugin, /emitPlaybackLevel\(byte\[\] pcm\)/);
+  assert.match(plugin, /put\("transport", "websocket"\)/);
   assert.match(plugin, /response\.function_call_arguments\.done/);
   assert.match(plugin, /put\("transport", "binary"\)/);
   assert.match(plugin, /socket\.send\(okio\.ByteString\.of\(pcm\)\)/);
   assert.match(plugin, /session\.created/);
-  assert.match(plugin, /response\.output_audio_transcript\.delta/);
+  assert.match(plugin, /response\.output_audio\.delta/);
   assert.match(plugin, /grok-transcribe/);
   assert.match(plugin, /onMessage\(WebSocket webSocket, okio\.ByteString bytes\)/);
   assert.match(plugin, /normalizeRealtimeTools/);

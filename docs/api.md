@@ -2,7 +2,7 @@
 
 > Canonical source: `forge/www/index.html` (the `SYSTEM_PROMPT` + `ForgeHost` bridge).
 > This file is a human-readable mirror — regenerate from the host when the bridge changes.
-> Version baseline: `2.7.121 / versionCode 271`.
+> Version baseline: `2.7.125 / versionCode 275`.
 
 `window.ForgeHost` (alias `window.forge`) is injected into every mini-app
 iframe by the host before `ready`. **All host APIs are async (Promises).
@@ -223,10 +223,11 @@ await voice.hasApiKey({ provider:'openai' }) // { configured }
 await voice.setApiKey({ provider:'openai'|'xai', apiKey }) // AES-GCM encrypted using Android Keystore; key remains on this device
 await ForgeHost.permissions.request('mic')
 ForgeHost.on('realtimeVoice.event', event => { /* typed status, transcript, tool_call, event, error */ })
-await voice.start({ provider:'openai'|'xai', voice?, model?, instructions?, tools?, route? })
-// OpenAI uses direct WebRTC audio tracks + data channel. xAI uses its documented realtime WebSocket and ForgeHost.mic PCM stream.
-await ForgeHost.mic.startStream({ sampleRate:24000, chunkMs:100, aec:true, noiseSuppressor:true }) // xAI input
-ForgeHost.on('mic.pcm', ({base64,sampleRate}) => voice.sendAudio({base64,sampleRate})) // xAI only; OpenAI WebRTC captures microphone natively
+await voice.start({ provider:'openai'|'xai', transport?:'webrtc'|'websocket', voice?, model?, instructions?, tools?, route? })
+// OpenAI defaults to direct WebRTC; optional WebSocket sends PCM and uses ForgeHost.mic. xAI uses its realtime WebSocket and ForgeHost.mic PCM stream.
+await ForgeHost.mic.startStream({ sampleRate:24000, chunkMs:100, aec:true, noiseSuppressor:true }) // xAI or OpenAI WebSocket input
+ForgeHost.on('mic.pcm', ({base64,sampleRate}) => voice.sendAudio({base64,sampleRate})) // xAI/OpenAI WebSocket; OpenAI WebRTC captures microphone natively
+ForgeHost.on('realtimeVoice.event', e => { if (e.type === 'playbackLevel') animateAvatar(e.level) }) // PCM websocket output level; WebRTC output level may be unavailable
 await voice.sendText({ text })
 await voice.sendToolResult({ callId, result: JSON.stringify(result) })
 await ForgeHost.mic.stopStream(); await voice.stop()
