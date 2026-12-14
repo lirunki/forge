@@ -52,6 +52,11 @@ test('v8.3 voice avatar is cataloged and uses waveform plus text viseme cues', (
   assert.match(avatar, /saveChat\(\)/);
   assert.match(avatar, /transport:provider==='openai'\?'websocket'/);
   assert.match(avatar, /h\.realtimeVoice\.start\(\{provider:provider,transport:provider==='openai'\?'websocket':undefined,voice:voice/);
+  assert.match(avatar, /voiceToolNames=Array\.isArray\(toolSettings\.enabledTools\)\?toolSettings\.enabledTools\.slice\(\):DEFAULT_TOOL_NAMES\.slice\(\)/);
+  assert.match(avatar, /h\.tools\.list\(\{riskMax:voiceRisk,names:voiceToolNames\}\)/);
+  assert.match(avatar, /h\.tools\.run\(\{name:d\.name,args:toolArgs,riskMax:voiceRisk\}\)/);
+  assert.match(avatar, /d\.type==='tool_call'&&d\.name&&d\.callId/);
+  assert.match(avatar, /tools:voiceTools/);
   const scripts=[...avatar.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script\s*>/gi)].map(m=>m[1]);
   assert.ok(scripts.length); for(const code of scripts) new Function(code);
 });

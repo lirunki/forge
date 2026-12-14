@@ -2125,6 +2125,9 @@ body {
    if(!h||!h.realtimeVoice)throw new Error('Realtime voice requires Forge 2.7.123 or newer.');
    await h.realtimeVoice.useConfiguredKey({provider:provider});await h.mic.requestPermission();
    var available=await h.realtimeVoice.isAvailable();if(!available.available)throw new Error('Realtime voice requires the native Forge app.');
+   var voiceTools=[],voiceRisk=toolSettings.riskMax||'safe',voiceToolNames=Array.isArray(toolSettings.enabledTools)?toolSettings.enabledTools.slice():DEFAULT_TOOL_NAMES.slice(),voiceInstructions='You are a helpful voice assistant. Keep responses concise and conversational. Use tools only when useful and avoid sensitive or destructive actions.';
+   if(toolSettings.enabled&&voiceToolNames.length){try{var listedTools=await h.tools.list({riskMax:voiceRisk,names:voiceToolNames});voiceTools=(listedTools.tools||[]).filter(function(t){return t&&t.function&&t.function.name}).map(function(t){return{type:'function',name:t.function.name,description:t.function.description||'',parameters:t.function.parameters||{type:'object',properties:{}}}})}catch(e){voiceTools=[]}}
+   if(voiceTools.length)voiceInstructions+=' You have '+voiceTools.length+' Forge tools selected in this app\'s tool settings. Use the relevant tool for requests it can perform; do not call tools outside the supplied list.';
    avatarVoiceState.off=h.on('realtimeVoice.event',async function(d){
     if(!d)return;
     if(d.type==='status'){
@@ -2134,10 +2137,11 @@ body {
      }else if(d.state==='error'||d.state==='disconnected')stopAvatarVoice();else if(d.state==='listening')avatarSetState('listening');
     }else if(d.type==='playbackLevel'||(d.type==='audio'&&d.direction==='output'))avatarOnPlayback(d);
     else if(d.type==='transcript')avatarOnTranscript(d);
+    else if(d.type==='tool_call'&&d.name&&d.callId){try{var toolArgs=JSON.parse(d.arguments||'{}');if(!toolArgs||typeof toolArgs!=='object'||Array.isArray(toolArgs))toolArgs={};var toolResult=await h.tools.run({name:d.name,args:toolArgs,riskMax:voiceRisk});await h.realtimeVoice.sendToolResult({callId:d.callId,result:JSON.stringify(toolResult)})}catch(toolError){try{await h.realtimeVoice.sendToolResult({callId:d.callId,result:JSON.stringify({error:toolError.message||String(toolError)})})}catch(sendError){setStatus('Voice tool result error: '+(sendError.message||sendError))}}}
     else if(d.type==='event'&&d.event&&d.event.type==='response.done'){avatarVoiceState.text='';avatarSetState('listening')}
     else if(d.type==='error')setStatus('Voice error: '+(d.message||'provider error'))
    });
-   await h.realtimeVoice.start({provider:provider,transport:provider==='openai'?'websocket':undefined,voice:voice||(provider==='xai'?'eve':'marin'),route:document.getElementById('avatarVoiceRoute').value,instructions:'You are a helpful voice assistant. Keep responses concise and conversational. Use tools only when useful and avoid sensitive or destructive actions.',tools:[]});
+   await h.realtimeVoice.start({provider:provider,transport:provider==='openai'?'websocket':undefined,voice:voice||(provider==='xai'?'eve':'marin'),route:document.getElementById('avatarVoiceRoute').value,instructions:voiceInstructions,tools:voiceTools});
    setStatus(APP_VERSION+' • Connecting voice…')
   }catch(e){avatarVoiceState.active=false;avatarVoiceState.connecting=false;btn.disabled=false;btn.textContent='🎙 Start';btn.setAttribute('aria-label','Start voice');if(avatarVoiceState.off){avatarVoiceState.off();avatarVoiceState.off=null}try{await h.realtimeVoice.stop()}catch(_){}avatarSetState('idle');setStatus(APP_VERSION+' • '+(e.message||'Voice setup failed'))}
  }
